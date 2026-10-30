@@ -1,0 +1,40 @@
+[project]
+name = "school-lab"
+version = "0.1.0"
+description = "Online school submission intake and extensible analyzers"
+authors = [
+    {name = "Hoang Nguyen",email = "tnguen00@gmail.com"}
+]
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+]
+
+[project.scripts]
+school-lab = "school_lab.cli:main"
+
+[tool.poetry]
+packages = [{ include = "school_lab", from = "src" }]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[dependency-groups]
+dev = [
+    "pytest (>=9.2.0,<10.0.0)",
+    "pytest-cov (>=7.1.0,<8.0.0)",
+    "ruff (>=0.17.7,<0.18.0)"
+]

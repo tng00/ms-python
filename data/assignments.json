@@ -1,0 +1,17 @@
+[
+  {
+    "assignment_id": "lab-1",
+    "allowed_template": "def solve():\n    return result\n",
+    "requirements": [
+      "Implement the solve function",
+      "Do not use third-party libraries"
+    ]
+  },
+  {
+    "assignment_id": "lab-2",
+    "allowed_template": "def main():\n    pass\n",
+    "requirements": [
+      "Implement the main entry point"
+    ]
+  }
+]
