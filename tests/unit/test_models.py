@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 
-from school_lab.models import AIDeclaration, Assignment, Submission
+from school_lab.models import AIDeclaration, AnalysisContext, Assignment, Submission
 from school_lab.parser import parse_submission
 
 
@@ -63,3 +63,30 @@ def test_ai_declaration_equality() -> None:
     second = AIDeclaration(used=False, tool=None, purpose=None, verified_by_student=True)
 
     assert first == second
+
+
+def test_analysis_context_config_payload(context: AnalysisContext) -> None:
+    payload = context.config_payload()
+
+    assert payload == {
+        "assignment": {
+            "assignment_id": "lab-1",
+            "allowed_template": "def solve():\n    return result\n",
+            "requirements": ("Requirement",),
+        },
+        "mode": "baseline",
+        "config_version": "1",
+    }
+
+
+def test_analysis_context_config_payload_returns_new_dict(context: AnalysisContext) -> None:
+    first = context.config_payload()
+    second = context.config_payload()
+
+    assert first == second
+    assert first is not second
+
+
+def test_analysis_context_is_frozen(context: AnalysisContext) -> None:
+    with pytest.raises(FrozenInstanceError):
+        context.mode = "stub"  # type: ignore[misc]

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Protocol, Self
 
-from school_lab.models import Assignment, Submission
+from school_lab.models import AnalysisContext, AnalysisReport, Assignment, Submission
 
 
 class SubmissionRepository(Protocol):
@@ -36,3 +36,10 @@ class SubmissionSource(Protocol):
     ) -> None: ...
 
     def __iter__(self) -> Iterator[SourceRecord]: ...
+
+
+class Analyzer(Protocol):
+    analyzer_id: str
+    analyzer_version: str
+
+    def analyze(self, submission: Submission, context: AnalysisContext) -> AnalysisReport: ...

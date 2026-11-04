@@ -1,7 +1,7 @@
 """Submission sources feeding raw records into the intake service."""
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from types import TracebackType
 from typing import Self, TextIO
@@ -54,4 +54,32 @@ class JsonlSubmissionSource:
                     format_error=f"Invalid JSON: {exc.msg} at column {exc.pos}",
                 )
                 continue
+            yield SourceRecord(line=line_number, payload=payload)
+
+
+class InMemorySubmissionSource:
+    """In-memory submission source with the same lifecycle contract as the JSONL source."""
+
+    def __init__(self, records: Iterable[object]) -> None:
+        self._records = tuple(records)
+        self._open = False
+
+    def __enter__(self) -> Self:
+        if self._open:
+            raise RuntimeError("Source is already open")
+        self._open = True
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._open = False
+
+    def __iter__(self) -> Iterator[SourceRecord]:
+        if not self._open:
+            raise RuntimeError("InMemorySubmissionSource must be used as a context manager")
+        for line_number, payload in enumerate(self._records, start=1):
             yield SourceRecord(line=line_number, payload=payload)
