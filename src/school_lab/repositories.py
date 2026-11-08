@@ -28,6 +28,9 @@ class InMemoryAssignmentCatalog:
     def get(self, assignment_id: str) -> Assignment | None:
         return self._items.get(assignment_id)
 
+    def values(self) -> tuple[Assignment, ...]:
+        return tuple(self._items.values())
+
 
 def load_assignments(path: Path) -> InMemoryAssignmentCatalog:
     raw = json.loads(path.read_text(encoding="utf-8"))

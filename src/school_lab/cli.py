@@ -18,6 +18,18 @@ from school_lab.repositories import (
     InMemorySubmissionRepository,
     load_assignments,
 )
+from school_lab.similarity.corpus import CorpusLineError
+from school_lab.similarity.models import (
+    Method,
+    SimilarityConfig,
+    SimilarityReport,
+)
+from school_lab.similarity.pipeline import stream_corpus_features
+from school_lab.similarity.service import (
+    DEFAULT_THRESHOLDS,
+    SimilarityIndex,
+    analyze_index,
+)
 from school_lab.sources import JsonlSubmissionSource
 
 
@@ -51,6 +63,41 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="analyzers",
         metavar="ID",
         help="Analyzer identifier; repeat to run several (default: all registered)",
+    )
+
+    similarity_parser = subparsers.add_parser(
+        "similarity",
+        help="Run streaming token or AST similarity baseline over a corpus JSONL",
+    )
+    similarity_parser.add_argument("path", type=Path, help="Path to a corpus JSONL file")
+    similarity_parser.add_argument(
+        "--assignments",
+        type=Path,
+        required=True,
+        help="Path to assignments.json",
+    )
+    similarity_parser.add_argument(
+        "--method",
+        choices=("token", "ast"),
+        default="token",
+        help="Similarity method (default: token)",
+    )
+    similarity_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=10,
+        help="Number of top similarity pairs to return (default: 10)",
+    )
+    similarity_parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Review signal threshold in [0, 1] (default: method baseline threshold)",
+    )
+    similarity_parser.add_argument(
+        "--config-version",
+        default="lab2-v1",
+        help="Configuration version recorded in the report",
     )
     return parser
 
@@ -135,6 +182,50 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+def _cmd_similarity(args: argparse.Namespace) -> int:
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    method: Method = args.method
+    threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLDS[method]
+    try:
+        config = SimilarityConfig(
+            method=method,
+            top_k=args.top_k,
+            review_threshold=threshold,
+            config_version=args.config_version,
+        )
+    except ValueError as exc:
+        print(f"Invalid similarity configuration: {exc}", file=sys.stderr)
+        return 2
+
+    index = SimilarityIndex()
+    try:
+        for features in stream_corpus_features(
+            args.path,
+            catalog,
+            method=config.method,
+            ngram_size=config.ngram_size,
+        ):
+            index.add(features)
+    except OSError as exc:
+        print(f"Cannot read corpus: {exc}", file=sys.stderr)
+        return 2
+    except CorpusLineError as exc:
+        print(f"Invalid corpus: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Invalid corpus: {exc}", file=sys.stderr)
+        return 2
+
+    templates = {
+        assignment.assignment_id: assignment.allowed_template for assignment in catalog.values()
+    }
+    report: SimilarityReport = analyze_index(index, config, templates)
+    print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -142,6 +233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_import(args)
     if args.command == "analyze":
         return _cmd_analyze(args)
+    if args.command == "similarity":
+        return _cmd_similarity(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 
