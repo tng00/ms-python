@@ -1,15 +1,16 @@
 """Feature index, top-k selection, revisions, and similarity report creation."""
 
+import heapq
+import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, datetime
 
 from school_lab.hashing import sha256_hex
-from school_lab.similarity.compare import compare_features
+from school_lab.similarity.compare import compare_features, score_features
 from school_lab.similarity.models import (
     CodeFeatures,
     Method,
-    NGram,
     RevisionGroup,
     SimilarityConfig,
     SimilarityPair,
@@ -36,12 +37,12 @@ def similarity_config_payload(
 
 
 class SimilarityIndex:
-    """In-memory feature index: stores feature sets and an inverted posting list."""
+    """In-memory index of feature sets with all eligible same-assignment pairs."""
 
     def __init__(self) -> None:
         self._features: list[CodeFeatures] = []
         self._by_id: dict[str, CodeFeatures] = {}
-        self._postings: dict[str, dict[NGram, list[int]]] = {}
+        self._by_assignment: dict[str, list[int]] = {}
 
     def add(self, features: CodeFeatures) -> None:
         if features.submission_id in self._by_id:
@@ -49,9 +50,7 @@ class SimilarityIndex:
         index = len(self._features)
         self._features.append(features)
         self._by_id[features.submission_id] = features
-        postings = self._postings.setdefault(features.assignment_id, {})
-        for ngram in features.ngrams:
-            postings.setdefault(ngram, []).append(index)
+        self._by_assignment.setdefault(features.assignment_id, []).append(index)
 
     def get(self, submission_id: str) -> CodeFeatures | None:
         return self._by_id.get(submission_id)
@@ -63,21 +62,16 @@ class SimilarityIndex:
         return len(self._features)
 
     def candidate_pairs(self) -> set[tuple[int, int]]:
+        """Enumerate same-assignment pairs of different students, including zero-overlap pairs."""
         candidates: set[tuple[int, int]] = set()
-        for postings in self._postings.values():
-            for indices in postings.values():
-                if len(indices) < 2:
-                    continue
-                for position, left_index in enumerate(indices):
-                    left = self._features[left_index]
-                    for right_index in indices[position + 1 :]:
-                        right = self._features[right_index]
-                        if left.student_id == right.student_id:
-                            continue
-                        if left_index < right_index:
-                            candidates.add((left_index, right_index))
-                        else:
-                            candidates.add((right_index, left_index))
+        for indices in self._by_assignment.values():
+            for position, left_index in enumerate(indices):
+                left = self._features[left_index]
+                for right_index in indices[position + 1 :]:
+                    right = self._features[right_index]
+                    if left.student_id == right.student_id:
+                        continue
+                    candidates.add((left_index, right_index))
         return candidates
 
 
@@ -101,9 +95,39 @@ def _revisions(index: SimilarityIndex) -> tuple[tuple[RevisionGroup, ...], int]:
     return tuple(revisions), skipped_pairs
 
 
+def _score_sort_value(score: float | None) -> float:
+    return math.inf if score is None else -score
+
+
 def _pair_sort_key(pair: SimilarityPair) -> tuple[float, str, str, str]:
-    score = -1.0 if pair.score is None else -pair.score
-    return (score, pair.left_submission_id, pair.right_submission_id, pair.method)
+    return (
+        _score_sort_value(pair.score),
+        pair.left_submission_id,
+        pair.right_submission_id,
+        pair.method,
+    )
+
+
+def _candidate_rank_key(
+    left: CodeFeatures,
+    right: CodeFeatures,
+) -> tuple[float, str, str, str]:
+    score, _ = score_features(left, right)
+    if left.submission_id <= right.submission_id:
+        left_id, right_id = left.submission_id, right.submission_id
+    else:
+        left_id, right_id = right.submission_id, left.submission_id
+    return (_score_sort_value(score), left_id, right_id, left.method)
+
+
+def _ranked_candidates(
+    candidates: Iterable[tuple[int, int]],
+    features: tuple[CodeFeatures, ...],
+) -> Iterator[tuple[tuple[float, str, str, str], int, int]]:
+    for left_index, right_index in candidates:
+        left = features[left_index]
+        right = features[right_index]
+        yield _candidate_rank_key(left, right), left_index, right_index
 
 
 def _ordered_pair(
@@ -130,16 +154,23 @@ def analyze_index(
     templates: Mapping[str, str],
 ) -> SimilarityReport:
     candidates = index.candidate_pairs()
-    pairs: list[SimilarityPair] = []
     all_features = index.all()
-    for left_index, right_index in candidates:
-        pairs.append(
-            _ordered_pair(
-                all_features[left_index],
-                all_features[right_index],
-                config=config,
-            )
+    # Two-phase top-k: rank all candidates with lightweight scores first, then
+    # build evidence/explanation only for selected pairs.
+    selected = heapq.nsmallest(
+        config.top_k,
+        _ranked_candidates(candidates, all_features),
+        key=lambda item: item[0],
+    )
+    selected.sort(key=lambda item: item[0])
+    pairs = [
+        _ordered_pair(
+            all_features[left_index],
+            all_features[right_index],
+            config=config,
         )
+        for _, left_index, right_index in selected
+    ]
     pairs.sort(key=_pair_sort_key)
     revisions, skipped_pairs = _revisions(index)
     payload = similarity_config_payload(config, templates)

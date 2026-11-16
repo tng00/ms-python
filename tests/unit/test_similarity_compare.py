@@ -4,7 +4,7 @@ import pytest
 
 from school_lab.models import Assignment
 from school_lab.similarity.ast_features import extract_ast_features
-from school_lab.similarity.compare import compare_features, jaccard
+from school_lab.similarity.compare import compare_features, jaccard, score_features
 from school_lab.similarity.models import CodeFeatures, CorpusSubmission
 from school_lab.similarity.token_features import extract_token_features
 
@@ -295,3 +295,65 @@ def test_template_only_different_assignment_pair_is_rejected() -> None:
     )
     with pytest.raises(ValueError, match="different assignments"):
         compare_features(left, right, threshold=0.5)
+
+
+def test_score_features_matches_compare_scores_and_statuses() -> None:
+    exact_left = token_features(
+        "x = 1\n",
+        submission_id="sub-a",
+        student_id="student-a",
+    )
+    exact_right = token_features(
+        "x = 1\n",
+        submission_id="sub-b",
+        student_id="student-b",
+    )
+    empty_left = extract_ast_features(
+        submission("", submission_id="sub-a", student_id="student-a"),
+        ASSIGNMENT,
+    )
+    empty_right = extract_ast_features(
+        submission("", submission_id="sub-b", student_id="student-b"),
+        ASSIGNMENT,
+    )
+    broken_left = extract_ast_features(
+        submission("def broken(:\n", submission_id="sub-a", student_id="student-a"),
+        ASSIGNMENT,
+    )
+    broken_right = extract_ast_features(
+        submission("def broken(:\n", submission_id="sub-b", student_id="student-b"),
+        ASSIGNMENT,
+    )
+    tokenize_left = token_features(
+        "x = (\n",
+        submission_id="sub-a",
+        student_id="student-a",
+    )
+    tokenize_right = token_features(
+        "y = 1\n",
+        submission_id="sub-b",
+        student_id="student-b",
+    )
+    for left, right, expected_status in (
+        (exact_left, exact_right, "ok"),
+        (empty_left, empty_right, "insufficient_data"),
+        (broken_left, broken_right, "syntax_error"),
+        (tokenize_left, tokenize_right, "tokenize_error"),
+    ):
+        score, status = score_features(left, right)
+        pair = compare_features(left, right, threshold=0.5)
+        assert status == pair.status == expected_status
+        assert score == pair.score
+    assert score_features(exact_left, exact_right) == (1.0, "ok")
+    assert score_features(empty_left, empty_right) == (None, "insufficient_data")
+    assert score_features(broken_left, broken_right) == (None, "syntax_error")
+    assert score_features(tokenize_left, tokenize_right) == (None, "tokenize_error")
+    with pytest.raises(ValueError, match="itself"):
+        score_features(exact_left, exact_left)
+    same_student = token_features(
+        "x = 1\n",
+        submission_id="sub-b",
+        student_id="student-a",
+    )
+    with pytest.raises(ValueError, match="same student"):
+        score_features(exact_left, same_student)

@@ -76,13 +76,7 @@ def _error_status(left: CodeFeatures, right: CodeFeatures) -> PairStatus:
     return "tokenize_error"
 
 
-def compare_features(
-    left: CodeFeatures,
-    right: CodeFeatures,
-    *,
-    threshold: float,
-    max_evidence: int = 20,
-) -> SimilarityPair:
+def _validate_pair_features(left: CodeFeatures, right: CodeFeatures) -> None:
     if left.submission_id == right.submission_id:
         raise ValueError("Cannot compare a submission with itself")
     if left.method != right.method:
@@ -91,6 +85,35 @@ def compare_features(
         raise ValueError("Cannot compare submissions from different assignments")
     if left.student_id == right.student_id:
         raise ValueError("Cannot compare submissions by the same student; track revisions instead")
+
+
+def score_features(
+    left: CodeFeatures,
+    right: CodeFeatures,
+) -> tuple[float | None, PairStatus]:
+    """Compute only Jaccard score/status for candidate ranking.
+
+    Full evidence, explanation and template details are intentionally deferred
+    to compare_features so top-k ranking does not build discarded payloads.
+    """
+    _validate_pair_features(left, right)
+    if left.error is not None or right.error is not None:
+        return None, _error_status(left, right)
+    shared = left.ngrams & right.ngrams
+    union = left.ngrams | right.ngrams
+    if not union:
+        return None, "insufficient_data"
+    return len(shared) / len(union), "ok"
+
+
+def compare_features(
+    left: CodeFeatures,
+    right: CodeFeatures,
+    *,
+    threshold: float,
+    max_evidence: int = 20,
+) -> SimilarityPair:
+    _validate_pair_features(left, right)
     if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
         raise ValueError("threshold must be a finite number in [0, 1]")
     if max_evidence < 1:

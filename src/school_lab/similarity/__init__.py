@@ -1,7 +1,7 @@
 """Streaming similarity baseline, AST comparison, and corpus evaluation."""
 
 from school_lab.similarity.ast_features import extract_ast_features
-from school_lab.similarity.compare import compare_features, jaccard
+from school_lab.similarity.compare import compare_features, jaccard, score_features
 from school_lab.similarity.corpus import (
     CorpusLineError,
     parse_corpus_pair,
@@ -58,6 +58,7 @@ __all__ = [
     "jaccard",
     "parse_corpus_pair",
     "parse_corpus_submission",
+    "score_features",
     "similarity_config_payload",
     "stream_corpus_features",
     "stream_corpus_pairs",

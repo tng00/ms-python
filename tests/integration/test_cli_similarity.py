@@ -112,6 +112,31 @@ def test_cli_similarity_token_and_ast_reports(
     assert all(pair["method"] == "ast" for pair in ast_report["pairs"])
 
 
+def test_cli_similarity_returns_complete_eligible_pair_set(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code = main(
+        [
+            "similarity",
+            str(CORPUS_PATH),
+            "--assignments",
+            str(ASSIGNMENTS_PATH),
+            "--method",
+            "token",
+            "--top-k",
+            "1000",
+        ]
+    )
+    output = capsys.readouterr()
+    assert exit_code == 0
+    assert output.err == ""
+    report = json.loads(output.out)
+    assert report["candidate_pairs_evaluated"] == 661
+    assert len(report["pairs"]) == 661
+    assert any(pair["status"] == "insufficient_data" for pair in report["pairs"])
+    assert all(pair["score"] is None for pair in report["pairs"][-1:])
+
+
 def test_cli_similarity_excludes_self_same_student_and_other_assignment(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

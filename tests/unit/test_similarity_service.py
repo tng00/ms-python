@@ -129,10 +129,42 @@ def test_index_candidates_exclude_self_same_student_and_other_assignments() -> N
     }
     assert candidates == {
         frozenset({"sub-a", "sub-b"}),
+        frozenset({"sub-a", "sub-d"}),
         frozenset({"sub-a2", "sub-b"}),
+        frozenset({"sub-a2", "sub-d"}),
+        frozenset({"sub-b", "sub-d"}),
     }
     with pytest.raises(ValueError, match="already indexed"):
         index.add(a)
+
+
+def test_index_includes_zero_overlap_and_insufficient_data_pairs() -> None:
+    index = SimilarityIndex()
+    for features in (
+        make_features("x = 1\n", submission_id="sub-a", student_id="student-a"),
+        make_features("y = 999\n", submission_id="sub-b", student_id="student-b"),
+        make_features("", submission_id="sub-empty-1", student_id="student-c"),
+        make_features("", submission_id="sub-empty-2", student_id="student-d"),
+    ):
+        index.add(features)
+    full_report = analyze_index(index, SimilarityConfig(top_k=10), TEMPLATES)
+    assert full_report.candidate_pairs_evaluated == 6
+    assert len(full_report.pairs) == 6
+    by_ids = {
+        (pair.left_submission_id, pair.right_submission_id): pair for pair in full_report.pairs
+    }
+    zero_overlap = by_ids[("sub-a", "sub-b")]
+    assert zero_overlap.score == 0.0
+    assert zero_overlap.status == "ok"
+    assert zero_overlap.review_required is False
+    empty_pair = by_ids[("sub-empty-1", "sub-empty-2")]
+    assert empty_pair.score is None
+    assert empty_pair.status == "insufficient_data"
+    assert empty_pair.review_required is False
+    top_report = analyze_index(index, SimilarityConfig(top_k=3), TEMPLATES)
+    assert len(top_report.pairs) == 3
+    assert all(pair.status == "ok" for pair in top_report.pairs)
+    assert all(pair.score is not None for pair in top_report.pairs)
 
 
 def test_repeated_student_versions_are_reported_as_revisions() -> None:
@@ -296,3 +328,44 @@ def test_template_addition_changes_explained_decision() -> None:
     assert new_report.pairs[0].score == 1.0
     assert new_report.pairs[0].template.template_explained is True
     assert new_report.pairs[0].review_required is False
+
+
+def test_analyze_index_builds_full_details_only_for_top_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import school_lab.similarity.service as service_module
+
+    index = SimilarityIndex()
+    for number in range(4):
+        index.add(
+            make_features(
+                "x = 1\n",
+                submission_id=f"sub-{number}",
+                student_id=f"student-{number}",
+            )
+        )
+    calls: list[tuple[str, str]] = []
+    original = service_module.compare_features
+
+    def tracking_compare(
+        left: CodeFeatures,
+        right: CodeFeatures,
+        *,
+        threshold: float,
+        max_evidence: int = 20,
+    ) -> object:
+        calls.append((left.submission_id, right.submission_id))
+        return original(
+            left,
+            right,
+            threshold=threshold,
+            max_evidence=max_evidence,
+        )
+
+    monkeypatch.setattr(service_module, "compare_features", tracking_compare)
+    report = analyze_index(index, SimilarityConfig(top_k=2), TEMPLATES)
+    assert report.candidate_pairs_evaluated == 6
+    assert len(report.pairs) == 2
+    assert len(calls) == 2
+    assert [pair.left_submission_id for pair in report.pairs] == ["sub-0", "sub-0"]
+    assert [pair.right_submission_id for pair in report.pairs] == ["sub-1", "sub-2"]
