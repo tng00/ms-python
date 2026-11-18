@@ -1,17 +1,63 @@
 """Application ports expressed as structural protocols."""
 
 from collections.abc import Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Protocol, Self
 
-from school_lab.models import AnalysisContext, AnalysisReport, Assignment, Submission
+from school_lab.models import (
+    AnalysisContext,
+    AnalysisJob,
+    AnalysisReport,
+    Assignment,
+    JobStatus,
+    Submission,
+)
 
 
 class SubmissionRepository(Protocol):
     def get(self, submission_id: str) -> Submission | None: ...
 
     def add(self, submission: Submission) -> None: ...
+
+
+class StateRepository(SubmissionRepository, Protocol):
+    def transaction(self) -> AbstractContextManager[None]: ...
+
+    def get_job(self, job_id: str) -> AnalysisJob | None: ...
+
+    def get_job_by_idempotency_key(self, idempotency_key: str) -> AnalysisJob | None: ...
+
+    def add_job(
+        self,
+        job: AnalysisJob,
+        *,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> None: ...
+
+    def update_job(self, job: AnalysisJob) -> None: ...
+
+    def list_jobs(
+        self,
+        *,
+        status: JobStatus | None = None,
+        submission_id: str | None = None,
+    ) -> tuple[AnalysisJob, ...]: ...
+
+    def count_jobs(self, status: JobStatus) -> int: ...
+
+    def next_attempt_no(
+        self,
+        submission_id: str,
+        analyzer_id: str,
+        config_hash: str,
+    ) -> int: ...
+
+    def save_report(self, job_id: str, report: AnalysisReport) -> None: ...
+
+    def get_report(self, job_id: str) -> AnalysisReport | None: ...
 
 
 class AssignmentCatalog(Protocol):

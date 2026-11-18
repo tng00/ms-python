@@ -1,0 +1,272 @@
+{
+  "schema_id": "school-lab-lab3-benchmark-v1",
+  "generated_at": "2026-11-17T03:28:52.534870+00:00",
+  "environment": {
+    "python_version": "3.14.10",
+    "python_implementation": "CPython",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "processor": "AMD64 Family 23 Model 104 Stepping 1, AuthenticAMD",
+    "cpu_count": 12,
+    "executable": "C:\\Users\\Hoang Nguyen\\AppData\\Local\\pypoetry\\Cache\\virtualenvs\\school-lab-XeFBC0iR-py3.14\\Scripts\\python.exe"
+  },
+  "parameters": {
+    "repeats": 3,
+    "delay_jobs": 12,
+    "delay_seconds": 0.03,
+    "delay_concurrency": 4,
+    "cpu_jobs": 8,
+    "cpu_iterations": 1000000,
+    "cpu_concurrency": 4,
+    "mixed_delay_jobs": 6,
+    "mixed_concurrency": 4,
+    "selected_backend": "thread",
+    "selected_timeout_seconds": 120.0,
+    "load_model": "deterministic synthetic submissions; fixed delay or fixed CPU loop"
+  },
+  "results": {
+    "delaying_source": {
+      "sequential": {
+        "wall_seconds_median": 0.3698563000652939,
+        "throughput_jobs_per_second_median": 32.44503337615592,
+        "error_count": 0,
+        "error_counts": [
+          0,
+          0,
+          0
+        ],
+        "wall_seconds_runs": [
+          0.3709143999731168,
+          0.3688389000017196,
+          0.3698563000652939
+        ],
+        "throughput_runs": [
+          32.3524780943251,
+          32.534529302478816,
+          32.44503337615592
+        ],
+        "status_counts": [
+          {
+            "succeeded": 12
+          },
+          {
+            "succeeded": 12
+          },
+          {
+            "succeeded": 12
+          }
+        ]
+      },
+      "threads": {
+        "wall_seconds_median": 0.09905499999877065,
+        "throughput_jobs_per_second_median": 121.14481853666074,
+        "error_count": 0,
+        "error_counts": [
+          0,
+          0,
+          0
+        ],
+        "wall_seconds_runs": [
+          0.09838899993337691,
+          0.09905499999877065,
+          0.10051000001840293
+        ],
+        "throughput_runs": [
+          121.96485387721874,
+          121.14481853666074,
+          119.3911053407905
+        ],
+        "status_counts": [
+          {
+            "succeeded": 12
+          },
+          {
+            "succeeded": 12
+          },
+          {
+            "succeeded": 12
+          }
+        ]
+      }
+    },
+    "cpu_analysis": {
+      "sequential": {
+        "wall_seconds_median": 1.1619869000278413,
+        "throughput_jobs_per_second_median": 6.884759199788156,
+        "error_count": 0,
+        "error_counts": [
+          0,
+          0,
+          0
+        ],
+        "wall_seconds_runs": [
+          1.1619869000278413,
+          1.1709513999521732,
+          1.1422202000394464
+        ],
+        "throughput_runs": [
+          6.884759199788156,
+          6.832051270724604,
+          7.003903450248666
+        ],
+        "status_counts": [
+          {
+            "succeeded": 8
+          },
+          {
+            "succeeded": 8
+          },
+          {
+            "succeeded": 8
+          }
+        ]
+      },
+      "threads": {
+        "wall_seconds_median": 1.1384133000392467,
+        "throughput_jobs_per_second_median": 7.027324785931612,
+        "error_count": 0,
+        "error_counts": [
+          0,
+          0,
+          0
+        ],
+        "wall_seconds_runs": [
+          1.1429252999369055,
+          1.1376790000358596,
+          1.1384133000392467
+        ],
+        "throughput_runs": [
+          6.999582562781343,
+          7.031860480634555,
+          7.027324785931612
+        ],
+        "status_counts": [
+          {
+            "succeeded": 8
+          },
+          {
+            "succeeded": 8
+          },
+          {
+            "succeeded": 8
+          }
+        ]
+      },
+      "processes": {
+        "wall_seconds_median": 0.803614699980244,
+        "throughput_jobs_per_second_median": 9.955019489061948,
+        "error_count": 0,
+        "error_counts": [
+          0,
+          0,
+          0
+        ],
+        "wall_seconds_runs": [
+          0.8010827999096364,
+          0.803614699980244,
+          0.8218261000001803
+        ],
+        "throughput_runs": [
+          9.9864832959869,
+          9.955019489061948,
+          9.734419483633149
+        ],
+        "status_counts": [
+          {
+            "succeeded": 8
+          },
+          {
+            "succeeded": 8
+          },
+          {
+            "succeeded": 8
+          }
+        ]
+      }
+    },
+    "selected_mode": {
+      "backend": "thread",
+      "concurrency_limit": 4,
+      "job_count": 8,
+      "sequential": {
+        "wall_seconds_median": 0.32366970006842166,
+        "throughput_jobs_per_second_median": 24.71655517433004,
+        "error_count": 1,
+        "error_counts": [
+          1,
+          1,
+          1
+        ],
+        "wall_seconds_runs": [
+          0.3232902999734506,
+          0.32481680007185787,
+          0.32366970006842166
+        ],
+        "throughput_runs": [
+          24.7455614989283,
+          24.629267938820263,
+          24.71655517433004
+        ],
+        "status_counts": [
+          {
+            "succeeded": 7,
+            "failed": 1
+          },
+          {
+            "succeeded": 7,
+            "failed": 1
+          },
+          {
+            "succeeded": 7,
+            "failed": 1
+          }
+        ]
+      },
+      "concurrent": {
+        "wall_seconds_median": 0.17960489995311946,
+        "throughput_jobs_per_second_median": 44.54221461712995,
+        "error_count": 1,
+        "error_counts": [
+          1,
+          1,
+          1
+        ],
+        "wall_seconds_runs": [
+          0.17960489995311946,
+          0.18259979994036257,
+          0.17542879993561655
+        ],
+        "throughput_runs": [
+          44.54221461712995,
+          43.81165807746128,
+          45.60254646292997
+        ],
+        "status_counts": [
+          {
+            "succeeded": 7,
+            "failed": 1
+          },
+          {
+            "succeeded": 7,
+            "failed": 1
+          },
+          {
+            "succeeded": 7,
+            "failed": 1
+          }
+        ]
+      },
+      "error_count_equal": true
+    }
+  },
+  "notes": "Последовательный режим вызывает анализаторы напрямую в текущем потоке. Конкурентные режимы используют управляемые задания, ограничение concurrency и один и тот же набор сдач; повторы включают запуск и закрытие executor.",
+  "analyzer_versions": {
+    "length": "1.0.0",
+    "bench-delay": "1.0.0",
+    "bench-cpu": "1.0.0",
+    "bench-failing": "1.0.0"
+  },
+  "config_hash_examples": {
+    "baseline": "45103e81cd90720b95d9edb43c52e6e0474ba0e2d62b32decb37fd32705e1018"
+  }
+}

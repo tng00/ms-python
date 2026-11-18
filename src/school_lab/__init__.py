@@ -15,33 +15,51 @@ from school_lab.analysis import (
 from school_lab.analyzers import LengthAnalyzer, TemplateAnalyzer, build_default_registry
 from school_lab.errors import DomainError, ErrorCode, ErrorInfo, SchemaError
 from school_lab.hashing import sha256_hex, submission_hash
+from school_lab.jobs import (
+    AnalysisJobExecutor,
+    CancellationToken,
+    ControlledAnalyzer,
+    JobEnqueueResult,
+    JobService,
+)
 from school_lab.models import (
+    TERMINAL_JOB_STATUSES,
     AIDeclaration,
     AnalysisContext,
+    AnalysisJob,
     AnalysisReport,
     Assignment,
     Evidence,
     Finding,
+    JobStatus,
     Submission,
 )
 from school_lab.parser import parse_assignments, parse_submission
 
 __all__ = [
+    "TERMINAL_JOB_STATUSES",
     "AIDeclaration",
     "AcceptanceResult",
     "AcceptanceService",
     "AcceptanceStatus",
     "AnalysisContext",
+    "AnalysisJob",
+    "AnalysisJobExecutor",
     "AnalysisReport",
     "AnalysisService",
     "AnalyzerRegistry",
     "Assignment",
+    "CancellationToken",
+    "ControlledAnalyzer",
     "DomainError",
     "ErrorCode",
     "ErrorInfo",
     "Evidence",
     "Finding",
     "ImportReport",
+    "JobEnqueueResult",
+    "JobService",
+    "JobStatus",
     "LengthAnalyzer",
     "SchemaError",
     "Submission",

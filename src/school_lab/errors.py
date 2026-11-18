@@ -11,6 +11,11 @@ class ErrorCode(StrEnum):
     UNKNOWN_ASSIGNMENT = "unknown_assignment"
     UNKNOWN_ANALYZER = "unknown_analyzer"
     PROCESSING = "processing_error"
+    QUEUE_FULL = "queue_full"
+    IDEMPOTENCY_CONFLICT = "idempotency_conflict"
+    JOB_NOT_FOUND = "job_not_found"
+    SUBMISSION_NOT_FOUND = "submission_not_found"
+    REPORT_NOT_AVAILABLE = "report_not_available"
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,4 +56,52 @@ class UnknownAnalyzerError(DomainError):
             ErrorCode.UNKNOWN_ANALYZER,
             "analyzer_id",
             f"Analyzer {analyzer_id!r} is not registered",
+        )
+
+
+class QueueFullError(DomainError):
+    def __init__(self, queue_limit: int) -> None:
+        super().__init__(
+            ErrorCode.QUEUE_FULL,
+            "queue_limit",
+            f"Analysis job queue is full (limit={queue_limit})",
+        )
+
+
+class IdempotencyConflictError(DomainError):
+    def __init__(self, idempotency_key: str, existing_job_id: str) -> None:
+        super().__init__(
+            ErrorCode.IDEMPOTENCY_CONFLICT,
+            "idempotency_key",
+            (
+                f"Idempotency key {idempotency_key!r} is already bound to job "
+                f"{existing_job_id!r} with a different request payload"
+            ),
+        )
+
+
+class JobNotFoundError(DomainError):
+    def __init__(self, job_id: str) -> None:
+        super().__init__(
+            ErrorCode.JOB_NOT_FOUND,
+            "job_id",
+            f"Analysis job {job_id!r} was not found",
+        )
+
+
+class SubmissionNotFoundError(DomainError):
+    def __init__(self, submission_id: str) -> None:
+        super().__init__(
+            ErrorCode.SUBMISSION_NOT_FOUND,
+            "submission_id",
+            f"Submission {submission_id!r} was not found",
+        )
+
+
+class ReportNotAvailableError(DomainError):
+    def __init__(self, job_id: str, status: str) -> None:
+        super().__init__(
+            ErrorCode.REPORT_NOT_AVAILABLE,
+            "job_id",
+            f"Report for job {job_id!r} is not available (status={status})",
         )

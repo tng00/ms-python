@@ -10,7 +10,14 @@ from pathlib import Path
 from school_lab.acceptance import AcceptanceService, AcceptanceStatus
 from school_lab.analysis import AnalysisService
 from school_lab.analyzers import build_default_registry
-from school_lab.errors import DomainError, SchemaError, UnknownAssignmentError
+from school_lab.errors import (
+    DomainError,
+    QueueFullError,
+    SchemaError,
+    UnknownAssignmentError,
+)
+from school_lab.jobs.executor import AnalysisJobExecutor
+from school_lab.jobs.service import JobService
 from school_lab.models import AnalysisContext, AnalysisReport
 from school_lab.parser import parse_submission
 from school_lab.repositories import (
@@ -98,6 +105,49 @@ def _build_parser() -> argparse.ArgumentParser:
         "--config-version",
         default="lab2-v1",
         help="Configuration version recorded in the report",
+    )
+
+    batch_parser = subparsers.add_parser(
+        "batch",
+        help="Run queued analysis jobs over a JSONL file with a bounded executor",
+    )
+    batch_parser.add_argument("path", type=Path, help="Path to a JSONL submissions file")
+    batch_parser.add_argument(
+        "--assignments",
+        type=Path,
+        required=True,
+        help="Path to assignments.json",
+    )
+    batch_parser.add_argument(
+        "--analyzer",
+        action="append",
+        dest="analyzers",
+        metavar="ID",
+        help="Analyzer identifier; repeat to run several (default: all registered)",
+    )
+    batch_parser.add_argument(
+        "--concurrency-limit",
+        type=int,
+        default=2,
+        help="Maximum number of concurrently running analyzers (default: 2)",
+    )
+    batch_parser.add_argument(
+        "--queue-limit",
+        type=int,
+        default=64,
+        help="Maximum number of queued jobs (default: 64)",
+    )
+    batch_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Per-job timeout in seconds (default: 30)",
+    )
+    batch_parser.add_argument(
+        "--executor",
+        choices=("thread", "process"),
+        default="thread",
+        help="Executor backend (default: thread)",
     )
     return parser
 
@@ -226,6 +276,107 @@ def _cmd_similarity(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_batch(args: argparse.Namespace) -> int:
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    registry = build_default_registry()
+    selected = tuple(args.analyzers) if args.analyzers else registry.ids()
+    unknown = [analyzer_id for analyzer_id in selected if analyzer_id not in registry.ids()]
+    if unknown:
+        print(f"Unknown analyzer: {unknown[0]}", file=sys.stderr)
+        return 2
+    try:
+        service = JobService(
+            InMemorySubmissionRepository(),
+            catalog,
+            registry,
+            queue_limit=args.queue_limit,
+        )
+        executor = AnalysisJobExecutor(
+            service,
+            registry,
+            concurrency_limit=args.concurrency_limit,
+            timeout_seconds=args.timeout,
+            backend=args.executor,
+        )
+    except ValueError as exc:
+        print(f"Invalid executor configuration: {exc}", file=sys.stderr)
+        return 2
+
+    acceptance = AcceptanceService(service.repository, catalog)
+    accepted_ids: list[str] = []
+    errors: list[str] = []
+    rejected: list[dict[str, str]] = []
+    try:
+        with JsonlSubmissionSource(args.path) as source:
+            for record in source:
+                if record.format_error is not None:
+                    errors.append(f"line {record.line}: format_error: {record.format_error}")
+                    continue
+                try:
+                    submission = parse_submission(record.payload)
+                    result = acceptance.accept(submission)
+                except SchemaError as exc:
+                    errors.append(
+                        f"line {record.line}: {exc.code.value}: {exc.field}: {exc.message}"
+                    )
+                    continue
+                except UnknownAssignmentError as exc:
+                    errors.append(
+                        f"line {record.line}: {exc.code.value}: {exc.field}: {exc.message}"
+                    )
+                    continue
+                if result.status is AcceptanceStatus.CONFLICT:
+                    errors.append(
+                        f"line {record.line}: conflict: submission_id: {submission.submission_id}"
+                    )
+                    continue
+                if result.status is AcceptanceStatus.DUPLICATE:
+                    continue
+                accepted_ids.append(submission.submission_id)
+    except OSError as exc:
+        print(f"Cannot read submissions: {exc}", file=sys.stderr)
+        return 2
+
+    job_ids: list[str] = []
+    try:
+        with executor:
+            for submission_id in accepted_ids:
+                for analyzer_id in selected:
+                    try:
+                        result = service.enqueue_analysis(
+                            submission_id,
+                            analyzer_id,
+                            f"batch:{submission_id}:{analyzer_id}",
+                        )
+                    except QueueFullError as exc:
+                        rejected.append(
+                            {
+                                "submission_id": submission_id,
+                                "analyzer_id": analyzer_id,
+                                "error": exc.message,
+                            }
+                        )
+                        continue
+                    if result.job.status.value == "queued":
+                        job_ids.append(result.job.job_id)
+            final_jobs = executor.run_queued(job_ids) if job_ids else ()
+    except (DomainError, ValueError) as exc:
+        print(f"Cannot execute jobs: {exc}", file=sys.stderr)
+        return 2
+
+    payload: dict[str, object] = {
+        "jobs": [asdict(job) for job in final_jobs],
+        "rejected": rejected,
+        "errors": errors,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    for error in errors:
+        print(error, file=sys.stderr)
+    return 1 if errors or rejected else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -235,6 +386,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_analyze(args)
     if args.command == "similarity":
         return _cmd_similarity(args)
+    if args.command == "batch":
+        return _cmd_batch(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 
