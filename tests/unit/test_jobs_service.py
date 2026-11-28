@@ -177,6 +177,13 @@ def test_cancellation_and_recovery_transitions(
     assert service.recover_incomplete_jobs() == ()
 
 
+def test_recovery_leaves_queued_jobs_pending(service: JobService) -> None:
+    queued = service.enqueue_analysis("sub-1", "length", "key-1").job
+
+    assert service.recover_incomplete_jobs() == ()
+    assert service.get_job(queued.job_id).status is JobStatus.QUEUED
+
+
 def test_successful_report_is_available_and_matches_job(
     service: JobService,
     repository: InMemorySubmissionRepository,

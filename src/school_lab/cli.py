@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -17,9 +18,10 @@ from school_lab.errors import (
     UnknownAssignmentError,
 )
 from school_lab.jobs.executor import AnalysisJobExecutor
-from school_lab.jobs.service import JobService
-from school_lab.models import AnalysisContext, AnalysisReport
+from school_lab.jobs.service import JobEnqueueResult, JobService
+from school_lab.models import AnalysisContext, AnalysisJob, AnalysisReport, JobStatus
 from school_lab.parser import parse_submission
+from school_lab.ports import StateRepository
 from school_lab.repositories import (
     InMemoryAssignmentCatalog,
     InMemorySubmissionRepository,
@@ -38,6 +40,7 @@ from school_lab.similarity.service import (
     analyze_index,
 )
 from school_lab.sources import JsonlSubmissionSource
+from school_lab.sqlite_state import SQLiteStateRepository
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -56,8 +59,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to assignments.json",
     )
 
-    analyze_parser = subparsers.add_parser("analyze", help="Run analyzers on a JSONL file")
-    analyze_parser.add_argument("path", type=Path, help="Path to a JSONL file")
+    analyze_parser = subparsers.add_parser(
+        "analyze",
+        help="Run analyzers on a JSONL file or execute a stored analysis job",
+    )
+    analyze_parser.add_argument(
+        "path",
+        type=Path,
+        nargs="?",
+        help="Path to a JSONL file (legacy one-shot mode)",
+    )
     analyze_parser.add_argument(
         "--assignments",
         type=Path,
@@ -71,6 +82,123 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="Analyzer identifier; repeat to run several (default: all registered)",
     )
+    analyze_parser.add_argument(
+        "--db",
+        type=Path,
+        help="SQLite state database; enables persistent job mode",
+    )
+    analyze_parser.add_argument(
+        "--submission-id",
+        help="Stored submission to enqueue and execute",
+    )
+    analyze_parser.add_argument(
+        "--job-id",
+        help="Existing stored job to execute",
+    )
+    analyze_parser.add_argument(
+        "--all-queued",
+        action="store_true",
+        help="Execute every queued job in the state database",
+    )
+    analyze_parser.add_argument(
+        "--idempotency-key",
+        help="Idempotency key for --submission-id",
+    )
+    analyze_parser.add_argument(
+        "--mode",
+        choices=("baseline", "stub"),
+        default="baseline",
+        help="Analysis mode for a new job (default: baseline)",
+    )
+    analyze_parser.add_argument(
+        "--config-version",
+        default="1",
+        help="Configuration version for a new job (default: 1)",
+    )
+    analyze_parser.add_argument(
+        "--concurrency-limit",
+        type=int,
+        default=2,
+        help="Maximum number of concurrently running stored jobs (default: 2)",
+    )
+    analyze_parser.add_argument(
+        "--queue-limit",
+        type=int,
+        default=64,
+        help="Maximum number of queued stored jobs (default: 64)",
+    )
+    analyze_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Per-job timeout in seconds (default: 30)",
+    )
+    analyze_parser.add_argument(
+        "--executor",
+        choices=("thread", "process"),
+        default="thread",
+        help="Executor backend for stored jobs (default: thread)",
+    )
+
+    submit_parser = subparsers.add_parser(
+        "submit",
+        help="Persist submissions from a JSONL file in a SQLite state database",
+    )
+    submit_parser.add_argument("path", type=Path, help="Path to a JSONL submissions file")
+    submit_parser.add_argument(
+        "--assignments",
+        type=Path,
+        required=True,
+        help="Path to assignments.json",
+    )
+    submit_parser.add_argument(
+        "--db",
+        type=Path,
+        required=True,
+        help="SQLite state database",
+    )
+
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Show stored analysis jobs",
+    )
+    status_parser.add_argument(
+        "--db",
+        type=Path,
+        required=True,
+        help="SQLite state database",
+    )
+    status_parser.add_argument(
+        "--assignments",
+        type=Path,
+        required=True,
+        help="Path to assignments.json",
+    )
+    status_parser.add_argument("--job-id", help="Filter by job identifier")
+    status_parser.add_argument("--submission-id", help="Filter by submission identifier")
+    status_parser.add_argument(
+        "--status",
+        choices=tuple(status.value for status in JobStatus),
+        help="Filter by job status",
+    )
+
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Show the stored report of a succeeded job",
+    )
+    report_parser.add_argument(
+        "--db",
+        type=Path,
+        required=True,
+        help="SQLite state database",
+    )
+    report_parser.add_argument(
+        "--assignments",
+        type=Path,
+        required=True,
+        help="Path to assignments.json",
+    )
+    report_parser.add_argument("--job-id", required=True, help="Job identifier")
 
     similarity_parser = subparsers.add_parser(
         "similarity",
@@ -149,6 +277,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default="thread",
         help="Executor backend (default: thread)",
     )
+    batch_parser.add_argument(
+        "--db",
+        type=Path,
+        help="Optional SQLite state database for durable batch history",
+    )
     return parser
 
 
@@ -158,6 +291,169 @@ def _load_catalog(path: Path) -> tuple[InMemoryAssignmentCatalog | None, int]:
     except (OSError, json.JSONDecodeError, DomainError) as exc:
         print(f"Cannot load assignments: {exc}", file=sys.stderr)
         return None, 2
+
+
+def _open_repository(path: Path | None) -> StateRepository:
+    if path is None:
+        return InMemorySubmissionRepository()
+    return SQLiteStateRepository(path)
+
+
+def _print_error(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def _cmd_submit(args: argparse.Namespace) -> int:
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    try:
+        repository = SQLiteStateRepository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _print_error(f"Cannot open state database: {exc}")
+        return 2
+    try:
+        acceptance = AcceptanceService(repository, catalog)
+        with JsonlSubmissionSource(args.path) as source:
+            report = acceptance.import_source(source)
+    except OSError as exc:
+        _print_error(f"Cannot read submissions: {exc}")
+        return 2
+    finally:
+        repository.close()
+    print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    try:
+        repository = SQLiteStateRepository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _print_error(f"Cannot open state database: {exc}")
+        return 2
+    registry = build_default_registry()
+    try:
+        service = JobService(repository, catalog, registry)
+        if args.job_id is not None:
+            jobs: tuple[AnalysisJob, ...] = (service.get_job(args.job_id),)
+        else:
+            jobs = service.list_jobs(
+                status=JobStatus(args.status) if args.status is not None else None,
+                submission_id=args.submission_id,
+            )
+    except DomainError as exc:
+        _print_error(str(exc))
+        return 2
+    finally:
+        repository.close()
+    print(json.dumps({"jobs": [asdict(job) for job in jobs]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    try:
+        repository = SQLiteStateRepository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _print_error(f"Cannot open state database: {exc}")
+        return 2
+    registry = build_default_registry()
+    try:
+        service = JobService(repository, catalog, registry)
+        report = service.get_report(args.job_id)
+    except DomainError as exc:
+        _print_error(str(exc))
+        return 2
+    finally:
+        repository.close()
+    print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_persistent_analyze(args: argparse.Namespace) -> int:
+    if args.path is not None:
+        _print_error("A path cannot be combined with persistent job mode")
+        return 2
+    selectors = sum(
+        (
+            args.submission_id is not None,
+            args.job_id is not None,
+            bool(args.all_queued),
+        )
+    )
+    if selectors != 1:
+        _print_error("Choose exactly one of --submission-id, --job-id, or --all-queued")
+        return 2
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    registry = build_default_registry()
+    selected = tuple(args.analyzers) if args.analyzers else registry.ids()
+    unknown = [analyzer_id for analyzer_id in selected if analyzer_id not in registry.ids()]
+    if unknown:
+        _print_error(f"Unknown analyzer: {unknown[0]}")
+        return 2
+    if args.submission_id is not None and args.idempotency_key is not None and len(selected) != 1:
+        _print_error("--idempotency-key requires exactly one --analyzer")
+        return 2
+    try:
+        repository = SQLiteStateRepository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _print_error(f"Cannot open state database: {exc}")
+        return 2
+    try:
+        service = JobService(
+            repository,
+            catalog,
+            registry,
+            queue_limit=args.queue_limit,
+        )
+        recovered = service.recover_incomplete_jobs()
+        executor = AnalysisJobExecutor(
+            service,
+            registry,
+            concurrency_limit=args.concurrency_limit,
+            timeout_seconds=args.timeout,
+            backend=args.executor,
+        )
+        with executor:
+            if args.job_id is not None:
+                job_ids = [service.get_job(args.job_id).job_id]
+            elif args.all_queued:
+                job_ids = [job.job_id for job in service.list_jobs(status=JobStatus.QUEUED)]
+            else:
+                assert args.submission_id is not None
+                job_ids = []
+                for analyzer_id in selected:
+                    key = args.idempotency_key or (
+                        f"cli:{args.submission_id}:{analyzer_id}:{args.mode}:{args.config_version}"
+                    )
+                    result: JobEnqueueResult = service.enqueue_analysis(
+                        args.submission_id,
+                        analyzer_id,
+                        key,
+                        mode=args.mode,
+                        config_version=args.config_version,
+                    )
+                    job_ids.append(result.job.job_id)
+            jobs = executor.run_queued(job_ids) if job_ids else ()
+    except (DomainError, ValueError) as exc:
+        _print_error(f"Cannot execute jobs: {exc}")
+        return 2
+    finally:
+        repository.close()
+
+    payload = {
+        "jobs": [asdict(job) for job in jobs],
+        "recovered": [asdict(job) for job in recovered],
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if all(job.status is JobStatus.SUCCEEDED for job in jobs) else 1
 
 
 def _cmd_import(args: argparse.Namespace) -> int:
@@ -176,6 +472,20 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
+    persistent = (
+        args.db is not None
+        or args.submission_id is not None
+        or args.job_id is not None
+        or bool(args.all_queued)
+    )
+    if persistent:
+        if args.db is None:
+            _print_error("Persistent job mode requires --db")
+            return 2
+        return _cmd_persistent_analyze(args)
+    if args.path is None:
+        _print_error("A JSONL path is required in legacy analyze mode")
+        return 2
     catalog, status = _load_catalog(args.assignments)
     if catalog is None:
         return status
@@ -287,84 +597,91 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         print(f"Unknown analyzer: {unknown[0]}", file=sys.stderr)
         return 2
     try:
-        service = JobService(
-            InMemorySubmissionRepository(),
-            catalog,
-            registry,
-            queue_limit=args.queue_limit,
-        )
-        executor = AnalysisJobExecutor(
-            service,
-            registry,
-            concurrency_limit=args.concurrency_limit,
-            timeout_seconds=args.timeout,
-            backend=args.executor,
-        )
-    except ValueError as exc:
-        print(f"Invalid executor configuration: {exc}", file=sys.stderr)
+        repository = _open_repository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        print(f"Cannot open state database: {exc}", file=sys.stderr)
         return 2
-
-    acceptance = AcceptanceService(service.repository, catalog)
-    accepted_ids: list[str] = []
-    errors: list[str] = []
-    rejected: list[dict[str, str]] = []
     try:
-        with JsonlSubmissionSource(args.path) as source:
-            for record in source:
-                if record.format_error is not None:
-                    errors.append(f"line {record.line}: format_error: {record.format_error}")
-                    continue
-                try:
-                    submission = parse_submission(record.payload)
-                    result = acceptance.accept(submission)
-                except SchemaError as exc:
-                    errors.append(
-                        f"line {record.line}: {exc.code.value}: {exc.field}: {exc.message}"
-                    )
-                    continue
-                except UnknownAssignmentError as exc:
-                    errors.append(
-                        f"line {record.line}: {exc.code.value}: {exc.field}: {exc.message}"
-                    )
-                    continue
-                if result.status is AcceptanceStatus.CONFLICT:
-                    errors.append(
-                        f"line {record.line}: conflict: submission_id: {submission.submission_id}"
-                    )
-                    continue
-                if result.status is AcceptanceStatus.DUPLICATE:
-                    continue
-                accepted_ids.append(submission.submission_id)
-    except OSError as exc:
-        print(f"Cannot read submissions: {exc}", file=sys.stderr)
-        return 2
+        try:
+            service = JobService(
+                repository,
+                catalog,
+                registry,
+                queue_limit=args.queue_limit,
+            )
+            executor = AnalysisJobExecutor(
+                service,
+                registry,
+                concurrency_limit=args.concurrency_limit,
+                timeout_seconds=args.timeout,
+                backend=args.executor,
+            )
+        except ValueError as exc:
+            print(f"Invalid executor configuration: {exc}", file=sys.stderr)
+            return 2
+        service.recover_incomplete_jobs()
 
-    job_ids: list[str] = []
-    try:
-        with executor:
-            for submission_id in accepted_ids:
-                for analyzer_id in selected:
+        acceptance = AcceptanceService(service.repository, catalog)
+        accepted_ids: list[str] = []
+        errors: list[str] = []
+        rejected: list[dict[str, str]] = []
+        try:
+            with JsonlSubmissionSource(args.path) as source:
+                for record in source:
+                    if record.format_error is not None:
+                        errors.append(f"line {record.line}: format_error: {record.format_error}")
+                        continue
                     try:
-                        result = service.enqueue_analysis(
-                            submission_id,
-                            analyzer_id,
-                            f"batch:{submission_id}:{analyzer_id}",
-                        )
-                    except QueueFullError as exc:
-                        rejected.append(
-                            {
-                                "submission_id": submission_id,
-                                "analyzer_id": analyzer_id,
-                                "error": exc.message,
-                            }
+                        submission = parse_submission(record.payload)
+                        result = acceptance.accept(submission)
+                    except SchemaError as exc:
+                        errors.append(
+                            f"line {record.line}: {exc.code.value}: {exc.field}: {exc.message}"
                         )
                         continue
-                    if result.job.status.value == "queued":
+                    except UnknownAssignmentError as exc:
+                        errors.append(
+                            f"line {record.line}: {exc.code.value}: {exc.field}: {exc.message}"
+                        )
+                        continue
+                    if result.status is AcceptanceStatus.CONFLICT:
+                        errors.append(
+                            f"line {record.line}: conflict: submission_id: "
+                            f"{submission.submission_id}"
+                        )
+                        continue
+                    accepted_ids.append(submission.submission_id)
+        except OSError as exc:
+            print(f"Cannot read submissions: {exc}", file=sys.stderr)
+            return 2
+
+        job_ids: list[str] = []
+        try:
+            with executor:
+                for submission_id in accepted_ids:
+                    for analyzer_id in selected:
+                        try:
+                            result = service.enqueue_analysis(
+                                submission_id,
+                                analyzer_id,
+                                f"batch:{submission_id}:{analyzer_id}",
+                            )
+                        except QueueFullError as exc:
+                            rejected.append(
+                                {
+                                    "submission_id": submission_id,
+                                    "analyzer_id": analyzer_id,
+                                    "error": exc.message,
+                                }
+                            )
+                            continue
                         job_ids.append(result.job.job_id)
-            final_jobs = executor.run_queued(job_ids) if job_ids else ()
-    except (DomainError, ValueError) as exc:
-        print(f"Cannot execute jobs: {exc}", file=sys.stderr)
-        return 2
+                final_jobs = executor.run_queued(job_ids) if job_ids else ()
+        except (DomainError, ValueError) as exc:
+            print(f"Cannot execute jobs: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        repository.close()
 
     payload: dict[str, object] = {
         "jobs": [asdict(job) for job in final_jobs],
@@ -374,7 +691,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     for error in errors:
         print(error, file=sys.stderr)
-    return 1 if errors or rejected else 0
+    failed = any(job.status is not JobStatus.SUCCEEDED for job in final_jobs)
+    return 1 if errors or rejected or failed else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -388,6 +706,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_similarity(args)
     if args.command == "batch":
         return _cmd_batch(args)
+    if args.command == "submit":
+        return _cmd_submit(args)
+    if args.command == "status":
+        return _cmd_status(args)
+    if args.command == "report":
+        return _cmd_report(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

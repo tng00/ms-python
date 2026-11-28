@@ -1,15 +1,16 @@
-# Отчёт по лабораторным работам №1 и №2
+# Отчёт по лабораторным работам №1–№3
 
 ## Траектория
 
-Python Core — основной уровень. Углубление не выбиралось. ИИ-модель в решение не подключена: все анализаторы, similarity-конвейер, evaluation и benchmark детерминированны и используют только стандартную библиотеку Python. Поэтому условная проверка ИИ-валидации (ответа внешней модели) не применима; использование ИИ как вспомогательного инструмента разработки описано в `AI_USAGE.md`.
+Python Core — основной уровень. Углубление не выбиралось. ИИ-модель в решение не подключена: все анализаторы, similarity-конвейер, evaluation, benchmark и управляемые задания детерминированны и используют только стандартную библиотеку Python. Поэтому условная проверка ИИ-валидации (ответа внешней модели) не применима; использование ИИ как вспомогательного инструмента разработки описано в `AI_USAGE.md`.
 
 ## Git
 
-- Ветка: `lab-2`.
-- Коммит этапа А: `feat: lab 2 stage A` (хэш `690957a`), тег `lab-2-stage-a`.
-- Финальный коммит: `feat: implement lab 2`, тег `lab-2`.
-- Базовая лабораторная №1 сохранена в ветке/теге `lab-1` (`9abbc23` — stage A, `cc9f669` — final).
+- Ветка: `lab-3`.
+- Коммит этапа А лабораторной №3: `feat: lab 3 stage A` (хэш `aed83ce`), тег `lab-3-stage-a`.
+- Финальный коммит: `feat: lab 3`, тег `lab-3`.
+- Лабораторная №2 сохранена в ветке/теге `lab-2` (`690957a` — stage A, `e232b0c` — final).
+- Лабораторная №1 сохранена в ветке/теге `lab-1` (`9abbc23` — stage A, `cc9f669` — final).
 
 ## Выполненные требования лабораторной №1
 
@@ -98,7 +99,66 @@ Python Core — основной уровень. Углубление не вы�
 
 - Пиковое потребление памяти снижается скромнее времени, потому что значительную часть peak memory занимают извлечённые признаки и локации, которые остаются in-memory; оптимизация убирает лишь полные детали отброшенных пар. Это согласуется с требованием документировать стоимость индекса и то, что потоковое чтение не даёт константной памяти.
 
-## Обязательные проверки
+## Выполненные требования лабораторной №3
+
+### Этап А: управляемые задания, очередь и исполнитель
+
+- `AnalysisJob` (`frozen=True, slots=True`) содержит `job_id`, `submission_id`, `submission_hash`, `analyzer_id`, `config_hash`, `status`, `attempt_no`, `created_at`, `started_at`, `finished_at`, `error_code`, `error_message`, `mode`, `config_version`. `JobStatus` — `queued`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out`; терминальные статусы вынесены в `TERMINAL_JOB_STATUSES`.
+- Постановка и выполнение разделены: `JobService.enqueue_analysis` только валидирует запрос, проверяет идемпотентность/лимит и сохраняет `queued`-задание; `AnalysisJobExecutor.run_queued` забирает задания и управляет переходами. `run_queued_async` выносит блокирующий координатор в `asyncio.to_thread`.
+- `concurrency_limit` ограничивает число одновременно `running` заданий. Исполнитель использует `ThreadPoolExecutor` или `ProcessPoolExecutor`; `queue_limit` ограничивает число `queued` заданий. При переполнении `QueueFullError` не создаёт задание и не меняет сдачу; проверка выполняется в транзакции.
+- `ControlledAnalyzer` с режимами `delay`, `error`, `hang` и событиями `started`/`release` даёт детерминированные сценарии для тестов: 20 заданий при лимите 3, переполнение очереди, отмена до/во время выполнения, таймаут, ошибка адаптера. Тесты синхронизируются через `threading.Event`/`Condition`, а не через случайные паузы.
+- Отмена: `executor.cancel` фиксирует терминальный `cancelled`, затем устанавливает `CancellationToken`; кооперативный адаптер просыпается и выбрасывает `CancelledError`. `AnalysisService` отдельно пробрасывает `asyncio.CancelledError`/`concurrent.futures.CancelledError`, не превращая их в `processing_error`; executor не проглатывает отмену.
+- Таймаут: дедлайн считается по `time.monotonic()`; по истечении задание получает `timed_out`, токен отменяется, поздний результат отбрасывается, потому что `complete_job` принимает только `running`. Тест `test_late_result_after_timeout_is_discarded` проверяет отсутствие отчёта.
+- Ошибка адаптера: `AnalysisService` Lab 1 возвращает `processing_error`-отчёт; executor распознаёт его и переводит задание в `failed` с `adapter_error`, не сохраняя отчёт как успешный.
+- Синхронный Lab 1 `analyze` адаптирован через `_execute_analyzer`, который собирает локальный реестр и прогоняет `AnalysisService`, сохраняя прежнюю валидацию отчёта и обработку ошибок.
+- CPU-анализ не блокирует event loop: `run_queued_async` использует `asyncio.to_thread`, а сами анализаторы работают в пуле; тест с heartbeat подтверждает, что событийный цикл продолжает выполняться, пока CPU-bound анализатор занят в worker-потоке.
+- CLI `batch` выполняет пакет заданий с `--concurrency-limit`, `--queue-limit`, `--timeout`, `--executor` и печатает финальные статусы; `batch --db` дополнительно сохраняет историю в SQLite.
+
+### Этап B: SQLite, идемпотентность и восстановление
+
+- `SQLiteStateRepository` реализует `StateRepository`: сдачи, задания, отчёты и привязка `idempotency_key → job_id/request_hash`. Схема версионируется через `PRAGMA user_version`, включены `PRAGMA foreign_keys=ON`, уникальность попытки `(submission_id, analyzer_id, config_hash, attempt_no)`, уникальность `report_id` и идемпотентного ключа.
+- Транзакции: `BEGIN IMMEDIATE` для внешней транзакции и savepoint'ы для вложенных. Глубина транзакции увеличивается только после успешного `BEGIN`/`SAVEPOINT`, поэтому ошибка захвата блокировки не оставляет фиктивное вложенное состояние. `JobService.complete_job` обновляет статус на `succeeded` и сохраняет отчёт в одной транзакции; при исключении в `save_report` откатываются оба изменения. In-memory репозиторий использует snapshot и ведёт себя так же. Это исключает состояние «succeeded без отчёта».
+- Сдача после приёма не изменяется: `add` отклоняет повтор `submission_id`; конфликт содержимого обнаруживается сервисом приёма, исходная версия остаётся прежней. `SQLiteStateRepository.get` возвращает сохранённую неизменяемую модель.
+- Идемпотентность: повтор с тем же ключом и теми же `submission_hash`/`analyzer_id`/`config_hash` возвращает существующее задание (`created=false`); тот же ключ с другим payload/версией конфигурации даёт `IdempotencyConflictError`. Повтор после `failed` с новым ключом создаёт `attempt_no=2`, сохраняя старое задание и его историю.
+- Восстановление после перезапуска: `recover_incomplete_jobs` переводит только `running` в `failed` с `error_code="interrupted"`; `queued` остаётся ожидающим и может быть выполнено через `analyze --all-queued`. Это различает «процесс исчез во время работы» и «задание ещё не начиналось». Восстановление запускают изменяющие команды `analyze`/`batch`; `status` и `report` остаются read-only и показывают сохранённый `running` без побочных изменений.
+- CLI: `submit` сохраняет сдачи; `analyze --db` ставит/выполняет задание по `--submission-id`, `--job-id` или `--all-queued`; `status` показывает историю с фильтрами; `report` возвращает отчёт только при наличии. Каждая команда открывает своё соединение, поэтому новый процесс видит ранее сохранённые результаты. Старые `import`, `analyze PATH` и `similarity` не изменены.
+- Контрактные тесты `tests/unit/test_state_repository.py` параметризованы на in-memory и SQLite: round-trip сдачи, история заданий, фильтры, уникальность попытки, неизменяемые поля, отчёт с evidence, откат транзакции, откат при ошибке сохранения отчёта, повторное открытие SQLite. Отдельные integration-тесты запускают CLI в новых процессах через `python -m school_lab`.
+
+### Измерения
+
+`reports/lab3/benchmark.json` создаётся `scripts/benchmark_lab3.py`; 3 повтора, медианы, одинаковый набор сдач для последовательного и конкурентного режимов, фиксированные задержка/CPU-цикл. Окружение: Windows 10, AMD64, 12 CPU, CPython 3.14.10.
+
+| Нагрузка | Режим | Wall median, с | Throughput, job/s | Ошибок |
+| --- | --- | ---: | ---: | ---: |
+| 12 задержек по 0.03 с, лимит 4 | последовательно | 0.369856 | 32.45 | 0 |
+| 12 задержек по 0.03 с, лимит 4 | потоки | 0.099055 | 121.14 | 0 |
+| 8 CPU-задач по 1 млн итераций, лимит 4 | последовательно | 1.161987 | 6.88 | 0 |
+| 8 CPU-задач по 1 млн итераций, лимит 4 | потоки | 1.138413 | 7.03 | 0 |
+| 8 CPU-задач по 1 млн итераций, лимит 4 | процессы | 0.803615 | 9.96 | 0 |
+| 8 смешанных задач, лимит 4 | последовательно | 0.323670 | 24.72 | 1 |
+| 8 смешанных задач, лимит 4 | потоки | 0.179605 | 44.54 | 1 |
+
+- Задержки: потоки дают ×3.73, потому что `time.sleep` освобождает GIL и ожидание перекрывается.
+- CPU: потоки дают ×1.02 — GIL сериализует байткод; процессы дают ×1.45 с учётом запуска/передачи. Отсутствие линейного ускорения обосновано стоимостью процессов и моделью нагрузки.
+- Смешанный набор: последовательно 0.323670 с / 24.72 job/s / 1 ошибка; потоки 0.179605 с / 44.54 job/s / 1 ошибка; `error_count_equal=true`, статусы 7 `succeeded` + 1 `failed` в обоих режимах.
+- Абсолютные секунды зависят от машины; в артефакте сохранены окружение, параметры, все повторы, статусы и счётчики ошибок.
+
+### Обязательные проверки лабораторной №3
+
+- **20 заданий, лимит 3.** `test_twenty_jobs_respect_concurrency_limit_of_three`: одновременно `running` не больше 3, все 20 завершаются, у каждого есть отчёт, `attempt_no` 1..20. Ожидание построено на событиях, не на случайных паузах.
+- **Переполнение очереди.** `test_queue_limit_rejects_without_changing_submission` и CLI-тест `batch`: лишняя постановка даёт `QueueFullError`, исходная сдача и уже созданные задания не меняются.
+- **Отмена до старта.** `test_cancel_queued_job_prevents_it_from_starting`: второй job отменяется, пока первый держит единственный worker; адаптер второго не вызывается.
+- **Отмена во время выполнения.** `test_cancel_running_job_wakes_cooperative_adapter`: токен будит `hang`-адаптер, задание остаётся `cancelled`, отчёта нет; `CancelledError` не превращается в `processing_error`.
+- **Таймаут.** `test_timeout_marks_job_timed_out_and_discards_late_result` и `test_late_result_after_timeout_is_discarded`: `timed_out`, отчёта нет, поздний успешный результат отбрасывается. `test_completed_future_before_deadline_is_not_marked_timed_out` проверяет, что результат, завершившийся до дедлайна, не теряется из-за гонки с обработкой уведомления.
+- **Ошибка адаптера.** `test_adapter_error_becomes_failed_job_without_report`: `failed`/`adapter_error`, отчёта нет.
+- **Идемпотентность.** `test_enqueue_is_idempotent_and_persists_hashes`, `test_idempotency_conflict_keeps_original_job`, CLI-тест с повтором и конфликтом: тот же ключ возвращает то же задание, другой payload даёт `idempotency_conflict`, исходное задание сохраняется.
+- **Повтор после failed.** `test_repeat_after_failed_uses_new_key_and_new_attempt`: старый ключ возвращает failed-задание, новый ключ создаёт `attempt_no=2`, история из двух заданий сохраняется.
+- **Атомарность.** `test_service_completion_rolls_back_when_report_save_fails` (in-memory и SQLite): после ошибки сохранения отчёта задание остаётся `running`, отчёта нет.
+- **Перезапуск.** `test_cli_status_is_read_only_and_analyze_recovers_interrupted_job_after_restart`: новый процесс сначала видит `running` через read-only `status`, затем изменяющая команда `analyze --all-queued` переводит его в `failed`/`interrupted`; `test_cli_runs_all_queued_jobs_left_by_previous_process`: `queued` переживает перезапуск и выполняется через `--all-queued`; `test_persistent_cli_survives_process_restart`: `submit → analyze → status → report` в разных процессах.
+- **Ошибка захвата SQLite.** `test_sqlite_failed_begin_does_not_leak_transaction_depth`: после `OperationalError` на `BEGIN IMMEDIATE` глубина транзакции остаётся нулевой, последующая транзакция корректно откатывается.
+- **Event loop.** `test_async_entrypoint_keeps_event_loop_responsive_under_cpu_work`: heartbeat тикает, пока CPU-bound анализатор занят.
+
+## Обязательные проверки лабораторных №1–2
 
 - **Идентичный код:** `exact_copy` даёт score 1.0 у token и AST; evidence ограничен и лежит в диапазонах строк; тесты `test_exact_copy_has_maximum_similarity_and_bounded_evidence`, `test_exact_copy_ast_has_maximum_similarity`, `test_corpus_pairs_have_expected_similarity_acceptance`.
 - **Переименование переменных:** token score < 1.0, AST score = 1.0; тесты нормализации AST и корпуса (`identifier_rename`).
@@ -122,20 +182,27 @@ poetry run ruff format --check .
 poetry run python scripts/build_similarity_corpus.py
 poetry run python scripts/run_lab2_evaluation.py
 poetry run python scripts/benchmark_lab2.py --mode both --output reports/lab2/benchmark.json
+poetry run python scripts/benchmark_lab3.py --output reports/lab3/benchmark.json
 poetry run school-lab import data/submissions.jsonl --assignments data/assignments.json
 poetry run school-lab analyze data/submissions.jsonl --assignments data/assignments.json
 poetry run school-lab similarity data/similarity/corpus.jsonl --assignments data/assignments.json --method token --top-k 10
 poetry run school-lab similarity data/similarity/corpus.jsonl --assignments data/assignments.json --method ast --top-k 10 --threshold 0.5
+poetry run school-lab submit data/submissions.jsonl --assignments data/assignments.json --db data/lab3.db
+poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.json --submission-id sub-001 --analyzer length --idempotency-key demo-1
+poetry run school-lab status --db data/lab3.db --assignments data/assignments.json
+poetry run school-lab report --db data/lab3.db --assignments data/assignments.json --job-id <job-id>
+poetry run school-lab batch data/submissions.jsonl --assignments data/assignments.json --analyzer length --concurrency-limit 2 --queue-limit 10
 ```
 
 Результаты на финальном коммите:
 
-- `pytest`: 333 passed.
-- Покрытие `school_lab`: 99% (1676 statements, 23 missed).
+- `pytest`: 402 passed.
+- Покрытие `school_lab`: 97% (2837 statements, 89 missed). Снижение относительно 99% в лабораторной №2 объясняется добавлением `jobs/benchmark.py` и subprocess-сценариев CLI, которые проверяются в отдельных процессах и не попадают в покрытие родительского pytest автоматически.
 - `ruff check .`: All checks passed.
-- `ruff format --check .`: 59 files already formatted.
-- `evaluation.json`: token threshold 0.35, F1 0.667, undefined 1/37; AST threshold 0.50, F1 0.980, undefined 2/37; 7 разобранных случаев ошибок.
-- `benchmark.json`: 3 повтора, N=100/1000/5000, baseline и optimized, `semantic_equivalence.all_equal=true`, analyze-время на N=5000 снижено на 81.79%, peak memory — на 10.16%.
+- `ruff format --check .`: 75 files already formatted.
+- `evaluation.json`: token threshold 0.35, F1 0.667, undefined 1/37; AST threshold 0.50, F1 0.980, undefined 2/37; 7 разобранных случаев: 3 ошибки, 2 контроля шаблона и 2 неопределённых результата.
+- `benchmark.json` лабораторной №2: 3 повтора, N=100/1000/5000, baseline и optimized, `semantic_equivalence.all_equal=true`, analyze-время на N=5000 снижено на 81.79%, peak memory — на 10.16%.
+- `reports/lab3/benchmark.json`: 3 повтора, задержки ×3.73, CPU-потоки ×1.02, CPU-процессы ×1.45, смешанный набор ×1.80 при равном числе ошибок.
 
 ## Демонстрация защиты
 
@@ -146,15 +213,25 @@ poetry run school-lab similarity data/similarity/corpus.jsonl --assignments data
 - **Почему оптимизация не изменила семантику.** `score_features` считает тот же Jaccard и статус, ключ сортировки и правило `_score_sort_value` сохранены, top-k выбирается тем же порядком, полный `compare_features` строится для выбранных пар; fingerprint и тесты равенства baseline/optimized на корпусе и N=100/1000/5000 подтверждают совпадение.
 - **Память и потоковость.** `JsonlSubmissionSource` и `iter_corpus_features` ленивы по чтению, но индекс хранит множества n-грамм, локации, шаблонные признаки и группы по заданиям, а `candidate_pairs()` — полное множество допустимых пар; память растёт с размером корпуса и не является константной. Это видно по peak memory в benchmark (≈79.2 МБ на N=5000 после оптимизации).
 - **Ограничения малого корпуса.** 47 сдач и 67 пар — синтетическая учебная выборка; метрики на ней не гарантируют качество на реальных работах, а пороги и шаблоны нужно пересматривать при изменении распределения.
+- **Переполнение очереди без побочных эффектов.** `enqueue_analysis` проверяет лимит и создаёт задание в одной транзакции; при `QueueFullError` нет ни новой строки задания, ни изменения сдачи. Тест сравнивает объект сдачи до и после отказа.
+- **Отмена — это не ошибка анализатора.** `AnalysisService` пробрасывает `CancelledError`, executor фиксирует `cancelled` и не сохраняет отчёт; иначе отменённое задание выглядело бы как `processing_error`. Для некооперативного потока отмена логическая: статус терминален, но работа может доработать; это явно документировано.
+- **Атомарность `succeeded` и отчёта.** Статус и отчёт пишутся в одной транзакции SQLite (или snapshot in-memory); тест с заведомо неверным `submission_hash` показывает откат к `running` без отчёта.
+- **Идемпотентность — обещание, а не кэш.** Ключ привязан к заданию и хешу запроса; повтор возвращает то же задание, другой payload — конфликт. После `failed` новый ключ создаёт новую попытку, а старые данные не перезаписываются.
+- **Перезапуск различает неизвестность и ожидание.** `running` после исчезновения процесса становится `failed`/`interrupted`, потому что результат неизвестен; `queued` не начинался и безопасно выполняется позже через `--all-queued`.
+- **Почему потоки не ускоряют CPU.** На задержках потоки перекрывают ожидание (×3.73), на CPU GIL даёт лишь ×1.02; процессы дают ×1.45 с накладными расходами. Это не противоречие требованию, а измеренный и обоснованный результат.
+- **Event loop.** `run_queued_async` выносит координатор в `asyncio.to_thread`, а CPU-работа идёт в пуле; heartbeat-тест фиксирует, что цикл не блокируется.
 
 ## Известные ограничения
 
-- Репозиторий in-memory; данные не сохраняются между запусками.
-- Анализаторы синхронные; конкурентный адаптер не входит в эту лабораторную.
+- In-memory режим сохранён для старых команд и тестов; SQLite-состояние доступно при явном `--db`. Данные не синхронизируются между процессами автоматически.
+- Поток Python нельзя принудительно прервать: отмена и таймаут в потоковом режиме логические. Некооперативный адаптер может доработать в фоне, хотя его результат уже отброшен; для строгого прерывания нужен процессный worker.
+- `ProcessPoolExecutor` требует picklable-адаптер и не получает токен отмены; при закрытии он дожидается процессов.
 - `LengthAnalyzer` и `TemplateAnalyzer` простые, принятый код не запускается.
-- Нет аутентификации, постоянного хранилища и HTTP-API.
-- `analyze` не запускает анализаторы для дубликатов и сообщает о конфликтах в `stderr`.
+- Нет аутентификации, HTTP-API и распределённой блокировки нескольких CLI-процессов; автоматическое восстановление `running` предполагает однопроцессный CLI.
+- `analyze` в legacy-режиме не запускает анализаторы для дубликатов и сообщает о конфликтах в `stderr`.
 - Учебный корпус синтетический и малый; результаты evaluation и пороги не являются универсальной калибровкой для реального потока.
 - Token- и AST-признаки не понимают семантику программ; AST-нормализация не является полным сравнением деревьев с edit distance и ограничена рекурсивным обходом.
 - `similarity` CLI строит полный индекс в памяти; потоковость чтения не делает память константной.
+- SQLite ограничивает очередь по числу заданий, а не по памяти; большой отчёт занимает место в БД.
+- Benchmark измеряет синтетическую нагрузку на одной машине; абсолютные секунды зависят от окружения, а выводы об ускорении ограничены моделью нагрузки.
 - ИИ-модель не подключена; условная проверка ИИ-валидации не применима.

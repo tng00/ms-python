@@ -79,3 +79,59 @@ def test_cli_batch_reports_queue_overflow_and_invalid_executor(
     assert exit_code == 2
     assert captured.out == ""
     assert "Invalid executor configuration" in captured.err
+
+
+def test_cli_batch_reports_unknown_analyzer_and_source_errors(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code = main(
+        [
+            "batch",
+            str(DATA_DIR / "submissions.jsonl"),
+            "--assignments",
+            str(DATA_DIR / "assignments.json"),
+            "--analyzer",
+            "unknown",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "Unknown analyzer" in captured.err
+
+    exit_code = main(
+        [
+            "batch",
+            str(tmp_path / "missing.jsonl"),
+            "--assignments",
+            str(DATA_DIR / "assignments.json"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "Cannot read submissions" in captured.err
+
+
+def test_cli_batch_imports_invalid_lines_without_stopping(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "state.db"
+    exit_code = main(
+        [
+            "batch",
+            str(DATA_DIR / "invalid_submissions.jsonl"),
+            "--assignments",
+            str(DATA_DIR / "assignments.json"),
+            "--analyzer",
+            "length",
+            "--db",
+            str(db_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    payload = json.loads(captured.out)
+    assert payload["errors"]
+    assert any("format_error" in error for error in payload["errors"])
+    assert any(job["submission_id"] == "sub-003" for job in payload["jobs"])

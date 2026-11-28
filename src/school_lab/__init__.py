@@ -35,6 +35,7 @@ from school_lab.models import (
     Submission,
 )
 from school_lab.parser import parse_assignments, parse_submission
+from school_lab.sqlite_state import SQLiteStateRepository
 
 __all__ = [
     "TERMINAL_JOB_STATUSES",
@@ -61,6 +62,7 @@ __all__ = [
     "JobService",
     "JobStatus",
     "LengthAnalyzer",
+    "SQLiteStateRepository",
     "SchemaError",
     "Submission",
     "TemplateAnalyzer",

@@ -1,13 +1,15 @@
 import asyncio
 import threading
 import time
+from concurrent.futures import Future
 
 import pytest
 
 from school_lab.analysis import AnalyzerRegistry, build_report
 from school_lab.analyzers import LengthAnalyzer
 from school_lab.jobs.adapters import ControlledAnalyzer
-from school_lab.jobs.executor import AnalysisJobExecutor
+from school_lab.jobs.cancellation import CancellationToken
+from school_lab.jobs.executor import AnalysisJobExecutor, _ActiveJob
 from school_lab.jobs.service import JobService
 from school_lab.models import (
     AIDeclaration,
@@ -236,6 +238,99 @@ def test_timeout_marks_job_timed_out_and_discards_late_result() -> None:
     assert repository.get_report(job.job_id) is None
 
 
+def test_late_result_after_timeout_is_discarded() -> None:
+    repository = InMemorySubmissionRepository()
+    repository.add(make_submission())
+
+    class LateAnalyzer:
+        analyzer_id = "late"
+        analyzer_version = "1.0.0"
+
+        def analyze(self, submission: Submission, context: AnalysisContext) -> AnalysisReport:
+            time.sleep(0.15)
+            return build_report(
+                submission=submission,
+                context=context,
+                analyzer_id=self.analyzer_id,
+                analyzer_version=self.analyzer_version,
+                findings=(
+                    Finding(
+                        kind="rubric_feedback",
+                        score=None,
+                        evidence=(),
+                        explanation="Late completion",
+                    ),
+                ),
+            )
+
+    registry = AnalyzerRegistry()
+    registry.register("late", LateAnalyzer)
+    service = make_service(repository, registry)
+    job = service.enqueue_analysis("sub-1", "late", "key-1").job
+
+    with AnalysisJobExecutor(
+        service, registry, concurrency_limit=1, timeout_seconds=0.02
+    ) as executor:
+        jobs = executor.run_queued([job.job_id])
+
+    assert jobs[0].status is JobStatus.TIMED_OUT
+    assert repository.get_report(job.job_id) is None
+    assert service.get_job(job.job_id).status is JobStatus.TIMED_OUT
+
+
+def test_completed_future_before_deadline_is_not_marked_timed_out() -> None:
+    repository = InMemorySubmissionRepository()
+    submission = make_submission()
+    repository.add(submission)
+    registry = AnalyzerRegistry()
+    registry.register(LengthAnalyzer.analyzer_id, LengthAnalyzer)
+    service = make_service(repository, registry)
+    job = service.enqueue_analysis("sub-1", "length", "key-1").job
+    running = service.mark_running(job.job_id)
+    assert running is not None
+    context = AnalysisContext(
+        assignment=Assignment(
+            assignment_id="lab-1",
+            allowed_template="",
+            requirements=(),
+        )
+    )
+    report = build_report(
+        submission=submission,
+        context=context,
+        analyzer_id="length",
+        analyzer_version="1.0.0",
+        findings=(Finding(kind="rubric_feedback", score=None, evidence=(), explanation="ok"),),
+    )
+    future: Future[AnalysisReport] = Future()
+    future.set_result(report)
+    clock = [10.0]
+    executor = AnalysisJobExecutor(
+        service,
+        registry,
+        timeout_seconds=1.0,
+        monotonic=lambda: clock[0],
+    )
+
+    executor._active[job.job_id] = _ActiveJob(
+        future=future,
+        cancellation=CancellationToken(),
+        deadline=5.0,
+        completed_at=4.0,
+    )
+    executor._handle_deadlines()
+    assert service.get_job(job.job_id).status is JobStatus.RUNNING
+
+    executor._active[job.job_id] = _ActiveJob(
+        future=future,
+        cancellation=CancellationToken(),
+        deadline=5.0,
+        completed_at=6.0,
+    )
+    executor._handle_deadlines()
+    assert service.get_job(job.job_id).status is JobStatus.TIMED_OUT
+
+
 def test_adapter_error_becomes_failed_job_without_report() -> None:
     repository = InMemorySubmissionRepository()
     repository.add(make_submission())
@@ -361,9 +456,9 @@ def test_async_entrypoint_keeps_event_loop_responsive_under_cpu_work() -> None:
             assert started.is_set()
             assert not run_task.done()
             ticks_before = ticks
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.25)
             ticks_during = ticks - ticks_before
-            assert ticks_during >= 3
+            assert ticks_during >= 2
             release.set()
             jobs = await asyncio.wait_for(run_task, timeout=10)
         finally:

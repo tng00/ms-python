@@ -76,6 +76,7 @@ class _ActiveJob:
     cancellation: CancellationToken
     deadline: float
     deadline_handled: bool = False
+    completed_at: float | None = None
 
 
 class AnalysisJobExecutor:
@@ -219,6 +220,13 @@ class AnalysisJobExecutor:
             with self._state_lock:
                 entry = self._active.pop(job_id, None)
             if entry is not None:
+                if (
+                    entry.completed_at is not None
+                    and entry.completed_at > entry.deadline
+                    and not entry.deadline_handled
+                ):
+                    self._timeout_active_job(job_id, entry)
+                    continue
                 self._finish_job(job_id, entry.future)
         return tuple(self._service.get_job(job_id) for job_id in tracked_ids)
 
@@ -312,23 +320,33 @@ class AnalysisJobExecutor:
         )
         with self._state_lock:
             self._active[job_id] = entry
-        future.add_done_callback(lambda _future, jid=job_id: self._notifications.put(("done", jid)))
+
+        def on_done(_future: Future[AnalysisReport], jid: str = job_id, item: _ActiveJob = entry):
+            with self._state_lock:
+                item.completed_at = self._monotonic()
+            self._notifications.put(("done", jid))
+
+        future.add_done_callback(on_done)
 
     def _handle_deadlines(self) -> None:
         now = self._monotonic()
-        due: list[str] = []
+        due: list[tuple[str, _ActiveJob]] = []
         with self._state_lock:
             for job_id, entry in self._active.items():
-                if not entry.deadline_handled and now >= entry.deadline:
+                if entry.deadline_handled:
+                    continue
+                if entry.completed_at is not None and entry.completed_at <= entry.deadline:
+                    continue
+                if now >= entry.deadline:
                     entry.deadline_handled = True
-                    due.append(job_id)
-        for job_id in due:
-            with self._state_lock:
-                entry = self._active.get(job_id)
-            if entry is None:
-                continue
-            self._service.timeout_job(job_id, self._timeout_seconds)
-            entry.cancellation.cancel()
+                    due.append((job_id, entry))
+        for job_id, entry in due:
+            self._timeout_active_job(job_id, entry)
+
+    def _timeout_active_job(self, job_id: str, entry: _ActiveJob) -> None:
+        entry.deadline_handled = True
+        self._service.timeout_job(job_id, self._timeout_seconds)
+        entry.cancellation.cancel()
 
     def _next_wait_timeout(self) -> float | None:
         with self._state_lock:

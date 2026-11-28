@@ -1,6 +1,6 @@
 # school-lab
 
-Основа системы онлайн-школы: приём сдач лабораторных, валидация, защита от дубликатов и конфликтов, расширяемые анализаторы с явным реестром, а также анализ сходства кода и воспроизводимая оценка качества.
+Учебная система онлайн-школы: приём и валидация сдач, расширяемые анализаторы, анализ сходства, ограниченный исполнитель заданий с отменой/таймаутом и состояние в SQLite.
 
 ## Требования
 
@@ -15,14 +15,6 @@ poetry install
 
 ## Лабораторная №1. Приём сдач и расширяемые анализаторы
 
-### Что реализовано
-
-- Устанавливаемый пакет `school-lab` с `src`-layout.
-- Неизменяемые модели `Submission`, `Assignment`, `AIDeclaration`, `Evidence`, `Finding`, `AnalysisReport`, `AnalysisContext`.
-- Runtime-валидация JSON, in-memory репозиторий, duplicate/conflict без перезаписи, SHA-256 по каноническому содержимому.
-- JSONL- и in-memory источники с контекстным менеджером.
-- Реестр анализаторов, `LengthAnalyzer`, `TemplateAnalyzer`, валидация отчётов.
-
 ### Запуск
 
 ```powershell
@@ -32,88 +24,61 @@ poetry run school-lab analyze data/submissions.jsonl --assignments data/assignme
 poetry run school-lab analyze data/submissions.jsonl --assignments data/assignments.json --analyzer length
 ```
 
-CLI `import` печатает JSON с `accepted`, `duplicate`, `errors`; неверная строка не останавливает импорт. CLI `analyze` печатает JSON-массив `AnalysisReport`; дубликаты пропускаются, конфликты и ошибки выводятся в `stderr` с кодом возврата `1`.
+`import` печатает JSON с `accepted`, `duplicate`, `errors`; битая строка не останавливает импорт и попадает в `errors` с номером строки, кодом, полем и сообщением. `analyze` печатает JSON-массив `AnalysisReport`; дубликаты пропускаются, конфликты/ошибки выводятся в `stderr` с кодом возврата `1`.
 
-### Контракт сдачи
+### Контракт сдачи и приём
 
-- `schema_version` — целое `1`; `bool` не допускается.
-- `submission_id`, `student_id`, `assignment_id` — непустые строки после `strip()`.
-- `submitted_at` — ISO 8601 с часовым поясом.
-- `text`, `code` — строки, хотя бы одна непустая после `strip()`.
-- `template_id` — непустая строка или `null`.
-- `ai_declaration` — объект ровно с полями `used`, `tool`, `purpose`, `verified_by_student`; при `used=true` `tool` и `purpose` непустые строки.
-- Лишние поля считаются нарушением схемы; коды ошибок: `format_error`, `schema_error`, `conflict`, `unknown_assignment`.
+- `schema_version` — целое `1`, `bool` запрещён; `submission_id`, `student_id`, `assignment_id` — непустые строки после `strip()`.
+- `submitted_at` — ISO 8601 с часовым поясом; `text`, `code` — строки, хотя бы одна непустая; `template_id` — непустая строка или `null`.
+- `ai_declaration` — строго четыре поля `used`, `tool`, `purpose`, `verified_by_student`; при `used=true` `tool` и `purpose` непустые. Лишние поля — ошибка схемы.
+- Коды ошибок: `format_error`, `schema_error`, `conflict`, `unknown_assignment`.
+- Хеш сдачи — SHA-256 канонического JSON без `submission_id` и `submitted_at`: тот же id и хеш → `duplicate`, другой хеш → `conflict` без перезаписи оригинала.
+- `JsonlSubmissionSource` и `InMemorySubmissionSource` работают через `with`; JSONL-файл закрывается при завершении, `break` и исключении.
 
-### Дубликаты, конфликты, источники и анализаторы
+### Контракт анализатора
 
-- Хеш сдачи — SHA-256 канонического JSON полей сдачи без `submission_id` и `submitted_at`; при том же id и том же хеше возвращается `duplicate`, при другом содержимом — `conflict` без перезаписи.
-- `JsonlSubmissionSource` и `InMemorySubmissionSource` используются через `with`; JSONL-файл закрывается при завершении, `break` и исключении, битый JSON возвращается как `format_error`.
-- `Analyzer` — `Protocol` с `analyze(submission, context) -> AnalysisReport`; `AnalysisContext` передаёт `Assignment` и `config_version`, `config_hash` считается по каноническому JSON контекста.
-- `LengthAnalyzer` считает непустые строки `text` и `code` и возвращает `rubric_feedback` с `score=None`.
-- `TemplateAnalyzer` ищет точные строки `allowed_template` в `code`, возвращает `similarity` и отдельное пояснение, что совпадения с шаблоном допустимы; evidence содержит номера строк исходного кода.
-- `AnalysisService` выбирает анализатор из `AnalyzerRegistry` и валидирует отчёт; ошибка анализатора превращается в `processing_error` с `review_required=True`. Третий анализатор подключается через `register` без изменения сервиса (пример — `tests/integration/test_extension.py`).
-- `Protocol` задаёт структурный контракт без наследования; `ABC` — номинальный контракт с явным наследованием. Порты проекта описаны через `Protocol`.
+`Analyzer` — `Protocol` с `analyze(submission, context) -> AnalysisReport`; `AnalysisContext` передаёт `Assignment`, `mode`, `config_version`, а `config_hash` считается по его каноническому JSON. `AnalysisService` выбирает анализатор из `AnalyzerRegistry`, валидирует отчёт и превращает ошибку анализатора в `processing_error` с `review_required=True`.
 
-### Проверка лабораторной №1
-
-```powershell
-poetry run pytest tests/unit tests/contract
-poetry run pytest tests/integration/test_cli_import.py tests/integration/test_cli_analyze.py
-```
+- `LengthAnalyzer` считает непустые строки `text` и `code` (`rubric_feedback`, `score=None`).
+- `TemplateAnalyzer` ищет точные строки `allowed_template` в `code`, возвращает `similarity`, evidence с номерами строк и отдельное пояснение, что совпадения с шаблоном допустимы.
+- Третий анализатор подключается через `registry.register(...)` без изменения `AnalysisService` (пример — `tests/integration/test_extension.py`).
+- `Protocol` — структурный контракт без наследования; `ABC` — номинальный контракт. Порты проекта описаны через `Protocol`.
 
 ## Лабораторная №2. Анализ сходства и оценка качества
 
-### Что реализовано
-
-- Потоковый конвейер `read → validate → extract features` без загрузки всего корпуса в список сдач.
-- Синтетический учебный корпус с происхождением примеров и разметкой пар.
-- Два метода сходства: token 3-граммы и нормализованный AST; Jaccard и объяснение вклада разрешённого шаблона.
-- Воспроизводимая оценка качества, анализ ошибок, профилирование и оптимизация top-k.
-
-### Запуск анализа сходства
+### Запуск
 
 ```powershell
 poetry run school-lab similarity data/similarity/corpus.jsonl --assignments data/assignments.json --method token --top-k 10
 poetry run school-lab similarity data/similarity/corpus.jsonl --assignments data/assignments.json --method ast --top-k 10 --threshold 0.5 --config-version lab2-v1
 ```
 
-CLI `similarity` печатает JSON `SimilarityReport`: `method`, `config_hash`, `submissions_processed`, `candidate_pairs_evaluated`, `skipped_same_student_pairs`, `revisions`, `pairs`. В паре есть `score`, `status`, `evidence` (номера строк исходного `code`), `template`, `explanation`, `review_required`.
+CLI печатает `SimilarityReport`: `method`, `config_hash`, `submissions_processed`, `candidate_pairs_evaluated`, `skipped_same_student_pairs`, `revisions`, `pairs`; в паре есть `score`, `status`, `evidence`, `template`, `explanation`, `review_required`.
 
-### Корпус и разметка
+### Корпус и конвейер
 
-`data/similarity/corpus.jsonl` и `data/similarity/pairs.jsonl` — детерминированно сгенерированный синтетический корпус: 47 сдач, 67 пар (30 tuning, 37 evaluation), 7 семейств tuning и 15 семейств evaluation без пересечения семейств, 10 пар `template_only`. Отношения: `exact_copy` — 9, `formatting_change` — 16, `identifier_rename` — 24, `common_template` — 10, `independent` — 8. У записей есть `submission_id`, `student_id`, `assignment_id`, `family_id`, `split`, `variant`, `derived_from`, `provenance`; у пар — `derivation_relation`, `template_only`, `left_family_id`, `right_family_id`, `family_id`, `provenance`.
+- `data/similarity/corpus.jsonl`: 47 синтетических сдач, 67 пар (30 tuning, 37 evaluation), 7 семейств tuning и 15 evaluation без пересечения, 10 пар `template_only`. Отношения: `exact_copy` 9, `formatting_change` 16, `identifier_rename` 24, `common_template` 10, `independent` 8.
+- `derivation_relation` и `template_only` — происхождение примера, а не вердикт о плагиате. `scripts/build_similarity_corpus.py` воспроизводит JSONL; реальные работы студентов не используются.
+- `iter_corpus_features`/`stream_corpus_features` читают JSONL лениво (`read → validate → features`), но индекс признаков, локации и группы по заданиям хранятся в памяти; `candidate_pairs()` перебирает все пары разных студентов одного задания, включая нулевое пересечение и пустой union. Память растёт с числом признаков и пар, а не является константной.
 
-`derivation_relation` и `template_only` описывают происхождение примера, а не вердикт о плагиате. Положительные учебные отношения: `exact_copy`, `formatting_change`, `identifier_rename`; отрицательные: `common_template`, `independent`. Скрипт `scripts/build_similarity_corpus.py` воспроизводит оба JSONL; тесты сверяют результат и отсутствие утечки семейств. Реальные работы студентов не использовались.
+### Методы и решение
 
-### Потоковый конвейер и память
+- **Token** использует `tokenize`, исключает комментарии и служебные токены, строит 3-граммы `ТИП:текст` и Jaccard `|A ∩ B| / |A ∪ B|`; строки шаблона сравниваются точно без `strip()`.
+- **AST** нормализует идентификаторы по первому появлению (`v1`, `v2`, …) в именах, аргументах, определениях, атрибутах, `except as`, именованных аргументах и алиасах; константы и типы узлов сохраняются. При `SyntaxError` — `status="syntax_error"`, `score=null`.
+- Пустой union даёт `insufficient_data`, `score=null`, `review_required=false`; ошибки токенизации/разбора дают `score=null`, пустое evidence.
+- `template_explained=true`, только если все общие непустые признаки входят в разрешённый шаблон обеих сдач; тогда `review_required=false` даже при `score=1.0`. Иначе `review_required = score >= threshold and not template_explained`. `score` — сигнал для ручной проверки.
+- Self-match, пары одного студента и разных заданий исключаются; повторные версии студента выносятся в `revisions`/`skipped_same_student_pairs`.
 
-`JsonlSubmissionSource` читает JSONL построчно; `iter_corpus_submissions`/`iter_corpus_features`/`stream_corpus_features` выполняют ленивую цепочку `read → validate → extract features`. Однако `SimilarityIndex` хранит in-memory признаки, локации и группы по заданиям, а `candidate_pairs()` строит полное множество допустимых пар: все пары разных студентов одного задания, включая пары с нулевым пересечением признаков и пустым union. Поэтому память растёт с размером корпуса и числом пар, а не является константной. После оптимизации полные evidence/explanation строятся только для выбранных top-k пар, но сам индекс остаётся in-memory.
+### Оценка качества и профилирование
 
-### Методы сходства
+Порог выбирается только на tuning (сетка 0.00..1.00, шаг 0.01; максимум F1, затем ближе к 0.5, затем меньший порог), evaluation используется только для отчёта. Неопределённые исходы исключаются из confusion matrix, но их доля публикуется.
 
-- **Token-метод** использует `tokenize`, исключает комментарии и служебные токены (`ENCODING`, `ENDMARKER`, `NEWLINE`, `NL`, `INDENT`, `DEDENT`, `COMMENT`, пробельные `ERRORTOKEN`), ключ токена — `ТИП:текст`, n-граммы по умолчанию 3, Jaccard `|A ∩ B| / |A ∪ B|`. Строки шаблона ищутся точным сравнением строк кода без `strip()`.
-- **AST-метод** разбирает код через `ast.parse`, обходит узлы и последовательно нормализует идентификаторы по первому появлению (`v1`, `v2`, …) в именах, аргументах, определениях, атрибутах, `except ... as ...`, именованных аргументах и `as`-алиасах. Константы и типы узлов сохраняются; при `SyntaxError` возвращается `status="syntax_error"` и `score=null`. Нормализация зависит от порядка обхода и не является полным сравнением деревьев.
-- **Пустые/ошибочные данные.** Пустой union даёт `status="insufficient_data"`, `score=null`, `review_required=false`; ошибки токенизации/разбора дают `score=null` и пустое evidence.
-- **Шаблон и решение.** `template_explained=true`, только когда общие признаки непусты и все входят в разрешённый шаблон обеих сдач; тогда `review_required` подавляется даже при `score=1.0`. Иначе `review_required = score >= threshold and not template_explained`. `score` — сигнал для ручной проверки, а не доказательство нарушения.
-- **Evidence.** Берутся до `max_evidence` общих n-грамм, сортировка по диапазонам строк и n-грамме; для каждой стороны сохраняются уникальные `Evidence(submission_id, field="code", start_line, end_line)` в границах исходного кода.
-- **Индекс.** Пары одного студента, self-match и разные задания исключаются; повторные версии одного студента попадают в `revisions` и `skipped_same_student_pairs`, а не сравниваются как плагиат.
-
-### Оценка качества
-
-`run_evaluation` сравнивает token и AST на фиксированном evaluation-наборе (37 пар), выбирая порог `review_required` только на tuning (30 пар) по сетке `0.00..1.00` с шагом `0.01`: максимум F1, затем ближайший к `0.5`, затем меньший порог. Утечка семейств проверяется `validate_corpus`. Неопределённые исходы исключаются из confusion matrix, но их доля публикуется.
-
-| Метод | Порог (tuning) | TP | FP | TN | FN | Precision | Recall | F1 | Undefined |
+| Метод | Порог | TP | FP | TN | FN | Precision | Recall | F1 | Undefined |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| token | 0.35 | 13 | 1 | 10 | 12 | 0.929 | 0.520 | 0.667 | 1/37 (0.027) |
-| ast | 0.50 | 24 | 1 | 10 | 0 | 0.960 | 1.000 | 0.980 | 2/37 (0.054) |
+| token | 0.35 | 13 | 1 | 10 | 12 | 0.929 | 0.520 | 0.667 | 1/37 |
+| ast | 0.50 | 24 | 1 | 10 | 0 | 0.960 | 1.000 | 0.980 | 2/37 |
 
-На tuning оба метода дали TP=24, TN=6, FP=0, FN=0. Подробный разбор 7 случаев и полный артефакт — в `REPORT.md` и `reports/lab2/evaluation.json`: 3 ошибки (1 false negative и 2 false positive), 2 контроля разрешённого шаблона (`pair-058`) и 2 неопределённых результата.
-
-### Профилирование и оптимизация
-
-`scripts/benchmark_lab2.py` воспроизводит нагрузочный эксперимент для N=100, 1000, 5000 (seed=2026, 3 повтора, без параллелизма), измеряет wall-time (`time.perf_counter`), peak memory (`tracemalloc`) и сохраняет окружение, параметры, cProfile/tracemalloc-срезы, baseline и optimized. Оптимизация — двухфазный top-k: для кандидатов считается лёгкий `score_features`, `heapq.nsmallest` выбирает top-k, и только для выбранных пар вызывается полный `compare_features`. Семантика подтверждается `semantic_fingerprint` и равенством результатов; подробные таблицы — в `REPORT.md`.
-
-### Воспроизведение отчётов
+Подробный разбор 7 случаев в `REPORT.md` и `reports/lab2/evaluation.json`: 3 ошибки (1 false negative и 2 false positive), 2 контроля разрешённого шаблона и 2 неопределённых результата. Benchmark для N=100/1000/5000 (seed=2026, 3 повтора, wall-time/peak memory, baseline и optimized) воспроизводится `scripts/benchmark_lab2.py`; оптимизация — двухфазный top-k: лёгкий `score_features` для ранжирования и полный `compare_features` только для выбранных пар, семантика подтверждена `semantic_fingerprint`.
 
 ```powershell
 poetry run python scripts/build_similarity_corpus.py
@@ -121,12 +86,51 @@ poetry run python scripts/run_lab2_evaluation.py
 poetry run python scripts/benchmark_lab2.py --mode both --output reports/lab2/benchmark.json
 ```
 
-`evaluation.json` детерминирован и проверяется тестом; в `benchmark.json` детерминированы параметры, счётчики и fingerprint'ы, абсолютные тайминги зависят от машины.
+## Лабораторная №3. Конкурентная обработка и состояние
 
-### Проверка лабораторной №2
+### Задания, очередь и исполнитель
+
+- `AnalysisJob` (`frozen=True, slots=True`) содержит `job_id`, `submission_id`, `submission_hash`, `analyzer_id`, `config_hash`, `status`, `attempt_no`, timestamps. Статусы: `queued`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out`.
+- `JobService.enqueue_analysis` отделяет постановку от выполнения, проверяет сдачу, задание, анализатор, хеши, идемпотентность и лимит `queue_limit`. При переполнении — `QueueFullError` без изменения сдачи.
+- `AnalysisJobExecutor` выполняет задания через `ThreadPoolExecutor` или `ProcessPoolExecutor` с `concurrency_limit`; одновременно `running` не больше лимита. `cancel` фиксирует `cancelled` и будит кооперативный адаптер через `CancellationToken`; отмена не превращается в `processing_error`, отчёт не сохраняется.
+- Тайм-аут проверяется координатором по `time.monotonic()`: задание получает `timed_out`, поздний результат отбрасывается. Поток Python нельзя принудительно остановить — отмена/таймаут логические; процессный режим требует picklable-адаптер и не получает токен отмены.
+- `AnalysisService` распознаёт `processing_error`; executor переводит такое задание в `failed` с `error_code="adapter_error"`.
+- `run_queued_async` выносит координатор в `asyncio.to_thread`, а CPU-анализ идёт в пуле; event loop остаётся живым (heartbeat-тест).
+
+### SQLite и CLI
+
+`SQLiteStateRepository` реализует `StateRepository`: сдачи, задания, идемпотентные ключи, отчёты. Схема версионируется `PRAGMA user_version`, включены внешние ключи, уникальность попытки `(submission_id, analyzer_id, config_hash, attempt_no)` и `report_id`. Вложенные транзакции используют savepoint'ы; `complete_job` обновляет `succeeded` и сохраняет отчёт в одной транзакции, при ошибке сохранения откатывает оба изменения.
+
+Идемпотентность: повтор ключа с теми же `submission_hash`/`analyzer_id`/`config_hash` возвращает тот же job (`created=false`); другой payload — `IdempotencyConflictError`. После `failed` новая попытка оформляется новым ключом и `attempt_no+1`, история сохраняется. Изменяющие команды `analyze`/`batch` перед выполнением вызывают `recover_incomplete_jobs`: `running` становится `failed`/`interrupted`, `queued` остаётся ожидающим. Команды `status` и `report` только читают состояние и не меняют статусы заданий.
 
 ```powershell
-poetry run pytest tests/unit/test_similarity_*.py tests/integration/test_cli_similarity.py tests/integration/test_lab2_*.py tests/integration/test_similarity_corpus.py
+# Сохранить сдачи в SQLite
+poetry run school-lab submit data/submissions.jsonl --assignments data/assignments.json --db data/lab3.db
+
+# Поставить и выполнить задание (повтор с тем же ключом идемпотентен)
+poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.json --submission-id sub-001 --analyzer length --idempotency-key demo-1
+
+# Выполнить существующее / все queued-задания
+poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.json --job-id <job-id>
+poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.json --all-queued
+
+# История и отчёт
+poetry run school-lab status --db data/lab3.db --assignments data/assignments.json
+poetry run school-lab report --db data/lab3.db --assignments data/assignments.json --job-id <job-id>
+```
+
+Старые `import`, `analyze PATH --assignments ...` и `similarity` сохранены; `batch` без `--db` использует in-memory хранилище, `batch --db` сохраняет историю. Файлы `*.db`, `*.db-wal`, `*.db-shm` не коммитятся.
+
+### Измерения и проверки
+
+`scripts/benchmark_lab3.py` воспроизводит нагрузку на одинаковом наборе (3 повтора, медианы, окружение, статусы, ошибки). На задержках 12×0.03 с потоки дают ×3.73; на CPU 8×1 млн итераций потоки ×1.02, процессы ×1.45; смешанный набор 8 задач — ×1.80 (0.3237 → 0.1796 с) при равном числе ошибок. Подробные таблицы — в `REPORT.md`.
+
+Проверки: 20 заданий при лимите 3, переполнение очереди, отмена до старта и во время выполнения, тайм-аут с отбрасыванием позднего результата, ошибка адаптера, идемпотентность и конфликт payload, повтор после `failed`, атомарный rollback при ошибке сохранения, перезапуск процессов, event loop heartbeat. Команды проверки:
+
+```powershell
+poetry run school-lab batch data/submissions.jsonl --assignments data/assignments.json --analyzer length --concurrency-limit 2 --queue-limit 10
+poetry run python scripts/benchmark_lab3.py --output reports/lab3/benchmark.json
+poetry run pytest
 poetry run ruff check .
 poetry run ruff format --check .
 ```
@@ -135,23 +139,27 @@ poetry run ruff format --check .
 
 ```text
 src/school_lab/
-  models.py        модели сдачи, отчёта, анализа
-  errors.py        коды и типы ошибок
+  models.py        модели сдачи, отчёта, AnalysisJob, JobStatus
+  errors.py        коды и типы ошибок, очередь и идемпотентность
   parser.py        runtime-валидация JSON
   hashing.py       канонический JSON и SHA-256
-  ports.py         Protocol-порты
-  repositories.py  in-memory репозиторий и каталог заданий
+  ports.py         Protocol-порты репозиториев, каталога, источника, анализатора
+  repositories.py  in-memory репозиторий состояния и каталог заданий
+  sqlite_state.py  SQLite-репозиторий с транзакциями и версией схемы
   sources.py       JSONL-источник и in-memory источник
   acceptance.py    сервис приёма
   analysis.py      реестр анализаторов и валидация отчётов
   analyzers/       LengthAnalyzer, TemplateAnalyzer
-  similarity/      token/AST признаки, corpus, pipeline, compare,
-                   service (индекс и top-k), evaluation, benchmark
-  cli.py           CLI import, analyze, similarity
+  jobs/            JobService, bounded executor, отмена, controllable adapter,
+                   benchmark
+  similarity/      token/AST признаки, corpus, pipeline, compare, service,
+                   evaluation, benchmark
+  cli.py           CLI import, analyze, similarity, batch, submit, status, report
 data/similarity/   corpus.jsonl и pairs.jsonl
-scripts/           builder корпуса, evaluation и benchmark
+scripts/           builder корпуса, evaluation и benchmark лабораторных №2–3
 reports/lab2/      evaluation.json и benchmark.json
-tests/             unit, contract, integration
+reports/lab3/      benchmark.json
+tests/             unit, contract, integration, включая subprocess-перезапуск SQLite
 ```
 
 ## Проверка качества
@@ -165,11 +173,15 @@ poetry run ruff format --check .
 
 ## Ограничения
 
-- Репозиторий in-memory: данные живут в пределах одного запуска.
-- Анализаторы синхронные; конкурентный адаптер появится в следующих лабораторных.
-- `LengthAnalyzer` и `TemplateAnalyzer` простые и не запускают принятый код.
-- Нет аутентификации, постоянного хранилища и сетевого API.
-- Учебный корпус мал (47 сдач, 67 пар) и синтетичен; метрики evaluation не доказывают качество на реальном потоке, а пороги требуют пересмотра при изменении шаблонов и распределения работ.
-- Token- и AST-признаки не понимают семантику программы; AST-нормализация зависит от порядка обхода и не является полным деревом edit distance.
-- `similarity` CLI строит полный индекс в памяти; оптимизация ускоряет и снижает память анализа top-k, но не превращает индексацию в потоковую с константной памятью.
-- ИИ-модель в решение не подключена; условная ИИ-валидация не применяется. Использование ИИ при разработке описано в `AI_USAGE.md`.
+- In-memory режим сохранён для старых команд и тестов; SQLite-состояние доступно при явном `--db`.
+- Поток Python нельзя принудительно прервать: отмена/таймаут логические; для строгого прерывания нужен процессный worker.
+- `ProcessPoolExecutor` требует picklable-адаптер и не получает токен отмены; при закрытии ждёт процессов.
+- `LengthAnalyzer` и `TemplateAnalyzer` простые, принятый код не запускается.
+- Нет аутентификации, HTTP-API и распределённой блокировки нескольких CLI-процессов; восстановление `running` предполагает однопроцессный CLI.
+- `analyze` в legacy-режиме не анализирует дубликаты и сообщает о конфликтах в `stderr`.
+- Учебный корпус синтетический и малый; пороги и метрики не являются универсальной калибровкой.
+- Token/AST не понимают семантику программ; AST-нормализация не является полным edit distance.
+- `similarity` строит полный индекс в памяти; потоковое чтение не делает память константной.
+- SQLite ограничивает очередь по числу заданий, а не по памяти; большой отчёт занимает место в БД.
+- Benchmark измеряет синтетическую нагрузку на одной машине; абсолютные секунды зависят от окружения.
+- ИИ-модель не подключена; условная проверка ИИ-валидации не применима.

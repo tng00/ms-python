@@ -199,10 +199,16 @@ class JobService:
             return cancelled
 
     def recover_incomplete_jobs(self) -> tuple[AnalysisJob, ...]:
+        """Fail jobs left in ``running`` by a previous process.
+
+        Durable ``queued`` jobs remain pending: they were never started, so a
+        later executor can run them without guessing what happened.  A
+        ``running`` job is ambiguous because the worker that owned it is gone.
+        """
         recovered: list[AnalysisJob] = []
         with self._repository.transaction():
             for job in self._repository.list_jobs():
-                if job.status not in {JobStatus.QUEUED, JobStatus.RUNNING}:
+                if job.status is not JobStatus.RUNNING:
                     continue
                 failed = replace(
                     job,
