@@ -16,9 +16,10 @@ from school_lab.models import (
     Finding,
     JobStatus,
     Submission,
+    TeacherDecision,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS submissions (
@@ -46,6 +47,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished_at TEXT,
     error_code TEXT,
     error_message TEXT,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    correlation_id TEXT NOT NULL DEFAULT '',
+    error_type TEXT,
+    retry_of_job_id TEXT REFERENCES jobs(job_id),
     mode TEXT NOT NULL,
     config_version TEXT NOT NULL,
     UNIQUE (submission_id, analyzer_id, config_hash, attempt_no)
@@ -72,7 +77,25 @@ CREATE TABLE IF NOT EXISTS reports (
     created_at TEXT NOT NULL,
     review_required INTEGER NOT NULL CHECK (review_required IN (0, 1))
 );
+
+CREATE TABLE IF NOT EXISTS teacher_decisions (
+    decision_id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL REFERENCES reports(report_id),
+    teacher_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (
+        outcome IN ('no_issue', 'needs_clarification', 'policy_violation')
+    ),
+    rationale TEXT,
+    created_at TEXT NOT NULL
+);
 """
+
+_JOB_MIGRATION_COLUMNS = (
+    ("max_attempts", "INTEGER NOT NULL DEFAULT 3"),
+    ("correlation_id", "TEXT NOT NULL DEFAULT ''"),
+    ("error_type", "TEXT"),
+    ("retry_of_job_id", "TEXT REFERENCES jobs(job_id)"),
+)
 
 
 def _submission_params(submission: Submission) -> tuple[object, ...]:
@@ -131,6 +154,10 @@ def _job_params(job: AnalysisJob) -> tuple[object, ...]:
         job.finished_at,
         job.error_code,
         job.error_message,
+        job.max_attempts,
+        job.correlation_id,
+        job.error_type,
+        job.retry_of_job_id,
         job.mode,
         job.config_version,
     )
@@ -150,6 +177,10 @@ def _row_to_job(row: sqlite3.Row) -> AnalysisJob:
         finished_at=row["finished_at"],
         error_code=row["error_code"],
         error_message=row["error_message"],
+        max_attempts=int(row["max_attempts"]),
+        correlation_id=row["correlation_id"],
+        error_type=row["error_type"],
+        retry_of_job_id=row["retry_of_job_id"],
         mode=row["mode"],
         config_version=row["config_version"],
     )
@@ -232,6 +263,28 @@ def _validate_report_matches_job(job: AnalysisJob, report: AnalysisReport) -> No
         raise ValueError("Report does not match its analysis job")
 
 
+def _decision_params(decision: TeacherDecision) -> tuple[object, ...]:
+    return (
+        decision.decision_id,
+        decision.report_id,
+        decision.teacher_id,
+        decision.outcome,
+        decision.rationale,
+        decision.created_at,
+    )
+
+
+def _row_to_decision(row: sqlite3.Row) -> TeacherDecision:
+    return TeacherDecision(
+        decision_id=row["decision_id"],
+        report_id=row["report_id"],
+        teacher_id=row["teacher_id"],
+        outcome=row["outcome"],
+        rationale=row["rationale"],
+        created_at=row["created_at"],
+    )
+
+
 class SQLiteStateRepository:
     """Transactional SQLite storage for submissions, jobs, and reports.
 
@@ -260,14 +313,25 @@ class SQLiteStateRepository:
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
         version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
-        if version not in {0, SCHEMA_VERSION}:
+        if version not in {0, 1, SCHEMA_VERSION}:
             self._connection.close()
             raise RuntimeError(
                 f"Unsupported state database schema version {version}; expected {SCHEMA_VERSION}"
             )
         self._connection.executescript(_SCHEMA)
-        if version == 0:
+        if version < SCHEMA_VERSION:
+            self._migrate_jobs(version)
             self._connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _migrate_jobs(self, version: int) -> None:
+        if version != 1:
+            return
+        existing = {
+            row["name"] for row in self._connection.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        for name, definition in _JOB_MIGRATION_COLUMNS:
+            if name not in existing:
+                self._connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
 
     @property
     def path(self) -> str:
@@ -392,8 +456,9 @@ class SQLiteStateRepository:
                 INSERT INTO jobs (
                     job_id, submission_id, submission_hash, analyzer_id, config_hash,
                     status, attempt_no, created_at, started_at, finished_at,
-                    error_code, error_message, mode, config_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_code, error_message, max_attempts, correlation_id,
+                    error_type, retry_of_job_id, mode, config_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 _job_params(job),
             )
@@ -415,6 +480,9 @@ class SQLiteStateRepository:
                 existing.config_hash,
                 existing.attempt_no,
                 existing.created_at,
+                existing.max_attempts,
+                existing.correlation_id,
+                existing.retry_of_job_id,
                 existing.mode,
                 existing.config_version,
             )
@@ -425,6 +493,9 @@ class SQLiteStateRepository:
                 job.config_hash,
                 job.attempt_no,
                 job.created_at,
+                job.max_attempts,
+                job.correlation_id,
+                job.retry_of_job_id,
                 job.mode,
                 job.config_version,
             )
@@ -434,7 +505,7 @@ class SQLiteStateRepository:
                 """
                 UPDATE jobs SET
                     status = ?, started_at = ?, finished_at = ?,
-                    error_code = ?, error_message = ?
+                    error_code = ?, error_message = ?, error_type = ?
                 WHERE job_id = ?
                 """,
                 (
@@ -443,6 +514,7 @@ class SQLiteStateRepository:
                     job.finished_at,
                     job.error_code,
                     job.error_message,
+                    job.error_type,
                     job.job_id,
                 ),
             )
@@ -529,6 +601,53 @@ class SQLiteStateRepository:
                 (job_id,),
             ).fetchone()
         return None if row is None else _row_to_report(row)
+
+    def find_report(self, report_id: str) -> AnalysisReport | None:
+        with self._lock:
+            self._check_open()
+            row = self._connection.execute(
+                "SELECT * FROM reports WHERE report_id = ?",
+                (report_id,),
+            ).fetchone()
+        return None if row is None else _row_to_report(row)
+
+    def save_teacher_decision(self, decision: TeacherDecision) -> None:
+        with self.transaction():
+            duplicate = self._connection.execute(
+                "SELECT 1 FROM teacher_decisions WHERE decision_id = ?",
+                (decision.decision_id,),
+            ).fetchone()
+            if duplicate is not None:
+                raise ValueError(f"Teacher decision {decision.decision_id!r} already exists")
+            if self.find_report(decision.report_id) is None:
+                raise ValueError(f"Report {decision.report_id!r} does not exist")
+            self._connection.execute(
+                """
+                INSERT INTO teacher_decisions (
+                    decision_id, report_id, teacher_id, outcome, rationale, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                _decision_params(decision),
+            )
+
+    def get_teacher_decision(self, decision_id: str) -> TeacherDecision | None:
+        with self._lock:
+            self._check_open()
+            row = self._connection.execute(
+                "SELECT * FROM teacher_decisions WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()
+        return None if row is None else _row_to_decision(row)
+
+    def list_teacher_decisions_by_report(self, report_id: str) -> tuple[TeacherDecision, ...]:
+        with self._lock:
+            self._check_open()
+            rows = self._connection.execute(
+                "SELECT * FROM teacher_decisions "
+                "WHERE report_id = ? ORDER BY created_at, decision_id",
+                (report_id,),
+            ).fetchall()
+        return tuple(_row_to_decision(row) for row in rows)
 
     def close(self) -> None:
         with self._lock:

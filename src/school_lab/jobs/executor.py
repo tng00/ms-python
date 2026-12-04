@@ -1,7 +1,9 @@
-"""Bounded job executor built on concurrent.futures with cancellation and timeouts."""
+"""Bounded job executor built on concurrent.futures with retries and recovery hooks."""
 
 import asyncio
+import logging
 import queue
+import random
 import threading
 import time
 from collections import deque
@@ -19,8 +21,14 @@ from dataclasses import dataclass
 from typing import Literal
 
 from school_lab.analysis import AnalysisService, AnalyzerRegistry
+from school_lab.errors import (
+    JobNotFoundError,
+    PermanentAnalyzerError,
+    TransientAnalyzerError,
+)
 from school_lab.hashing import sha256_hex
 from school_lab.jobs.cancellation import CancellationToken
+from school_lab.jobs.retry import RetryPolicy
 from school_lab.jobs.service import JobService
 from school_lab.models import (
     AnalysisContext,
@@ -29,6 +37,8 @@ from school_lab.models import (
     JobStatus,
 )
 from school_lab.ports import Analyzer
+
+logger = logging.getLogger("school-lab.executor")
 
 Backend = Literal["thread", "process"]
 
@@ -80,7 +90,7 @@ class _ActiveJob:
 
 
 class AnalysisJobExecutor:
-    """Runs queued jobs with bounded concurrency, timeouts, and cancellation."""
+    """Runs queued jobs with bounded concurrency, timeouts, retries, and cancellation."""
 
     def __init__(
         self,
@@ -91,6 +101,9 @@ class AnalysisJobExecutor:
         timeout_seconds: float = 30.0,
         backend: Backend = "thread",
         monotonic: Callable[[], float] = time.monotonic,
+        retry_policy: RetryPolicy | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        rng: random.Random | None = None,
     ) -> None:
         if (
             isinstance(concurrency_limit, bool)
@@ -112,11 +125,15 @@ class AnalysisJobExecutor:
         self._timeout_seconds = float(timeout_seconds)
         self._backend: Backend = backend
         self._monotonic = monotonic
+        self._retry_policy = retry_policy or RetryPolicy(max_attempts=service.max_attempts)
+        self._sleep = sleep
+        self._rng = rng or random.Random()
         self._pool: Executor | None = None
         self._closed = False
         self._run_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._active: dict[str, _ActiveJob] = {}
+        self._job_meta: dict[str, dict[str, object]] = {}
         self._notifications: queue.Queue[tuple[str, str]] = queue.Queue()
 
     @property
@@ -130,6 +147,10 @@ class AnalysisJobExecutor:
     @property
     def backend(self) -> Backend:
         return self._backend
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        return self._retry_policy
 
     def __enter__(self) -> "AnalysisJobExecutor":
         self._ensure_pool()
@@ -188,19 +209,15 @@ class AnalysisJobExecutor:
         self,
         job_ids: Sequence[str] | None = None,
     ) -> tuple[AnalysisJob, ...]:
-        """Run the blocking executor loop off the event loop thread.
-
-        CPU-bound analyzers run in the executor's worker pool, while the
-        coordinator itself is moved to a helper thread so an async caller can
-        keep serving other work.
-        """
         return await asyncio.to_thread(self.run_queued, job_ids)
 
     def _run_queued(self, job_ids: Sequence[str] | None) -> tuple[AnalysisJob, ...]:
         pool = self._ensure_pool()
         tracked_ids, pending = self._load_pending(job_ids)
+        tracked = list(tracked_ids)
         with self._state_lock:
             self._active.clear()
+            self._job_meta.clear()
         while pending or self._active:
             self._dispatch_ready(pool, pending)
             self._handle_deadlines()
@@ -227,8 +244,11 @@ class AnalysisJobExecutor:
                 ):
                     self._timeout_active_job(job_id, entry)
                     continue
-                self._finish_job(job_id, entry.future)
-        return tuple(self._service.get_job(job_id) for job_id in tracked_ids)
+                retry = self._finish_job(job_id, entry.future)
+                if retry is not None:
+                    pending.append(retry)
+                    tracked.append(retry.job_id)
+        return tuple(self._service.get_job(job_id) for job_id in tracked)
 
     def _load_pending(
         self,
@@ -243,8 +263,6 @@ class AnalysisJobExecutor:
         for job_id in tracked_ids:
             job = repository.get_job(job_id)
             if job is None:
-                from school_lab.errors import JobNotFoundError
-
                 raise JobNotFoundError(job_id)
             jobs.append(job)
         return tracked_ids, deque(job for job in jobs if job.status is JobStatus.QUEUED)
@@ -254,17 +272,90 @@ class AnalysisJobExecutor:
             job = pending.popleft()
             self._dispatch_job(pool, job.job_id)
 
+    def _meta_fields(self, job_id: str) -> dict[str, object]:
+        with self._state_lock:
+            meta = self._job_meta.get(job_id, {})
+            return {
+                "correlation_id": meta.get("correlation_id"),
+                "job_id": job_id,
+                "attempt_no": meta.get("attempt_no"),
+            }
+
+    def _duration_ms(self, job_id: str) -> int | None:
+        with self._state_lock:
+            meta = self._job_meta.get(job_id)
+        if meta is None or meta.get("started") is None:
+            return None
+        return int((time.monotonic() - float(meta["started"])) * 1000)
+
+    def _pop_meta(self, job_id: str) -> dict[str, object]:
+        with self._state_lock:
+            return self._job_meta.pop(job_id, {})
+
+    def _log(
+        self,
+        level: int,
+        event: str,
+        job_id: str,
+        *,
+        status: str | None = None,
+        error_code: str | None = None,
+        analyzer_version: str | None = None,
+        analyzer_id: str | None = None,
+        duration_ms: int | None = None,
+        correlation_id: str | None = None,
+        attempt_no: int | None = None,
+        requeued_job_id: str | None = None,
+    ) -> None:
+        meta = self._meta_fields(job_id)
+        fields = {
+            "correlation_id": correlation_id or meta.get("correlation_id"),
+            "job_id": job_id,
+            "attempt_no": attempt_no or meta.get("attempt_no"),
+            "status": status,
+            "duration_ms": duration_ms,
+            "error_code": error_code,
+            "analyzer_version": analyzer_version,
+            "analyzer_id": analyzer_id,
+            "requeued_job_id": requeued_job_id,
+        }
+        logger.log(level, event, extra=fields)
+
     def _dispatch_job(self, pool: Executor, job_id: str) -> None:
         running = self._service.mark_running(job_id)
         if running is None:
             return
+        with self._state_lock:
+            self._job_meta[job_id] = {
+                "started": time.monotonic(),
+                "correlation_id": running.correlation_id,
+                "attempt_no": running.attempt_no,
+                "analyzer_id": running.analyzer_id,
+            }
+        self._log(
+            logging.INFO,
+            "job.started",
+            job_id,
+            status="running",
+            analyzer_id=running.analyzer_id,
+        )
         submission = self._service.repository.get(running.submission_id)
         if submission is None:
             self._service.fail_job(
                 job_id,
                 "submission_missing",
                 f"Submission {running.submission_id!r} is no longer available",
+                error_type="permanent",
             )
+            self._log(
+                logging.ERROR,
+                "job.failed",
+                job_id,
+                status="failed",
+                error_code="submission_missing",
+                duration_ms=self._duration_ms(job_id),
+            )
+            self._pop_meta(job_id)
             return
         assignment = self._service.catalog.get(submission.assignment_id)
         if assignment is None:
@@ -272,7 +363,17 @@ class AnalysisJobExecutor:
                 job_id,
                 "unknown_assignment",
                 f"Assignment {submission.assignment_id!r} is no longer available",
+                error_type="permanent",
             )
+            self._log(
+                logging.ERROR,
+                "job.failed",
+                job_id,
+                status="failed",
+                error_code="unknown_assignment",
+                duration_ms=self._duration_ms(job_id),
+            )
+            self._pop_meta(job_id)
             return
         context = AnalysisContext(
             assignment=assignment,
@@ -284,7 +385,17 @@ class AnalysisJobExecutor:
                 job_id,
                 "config_changed",
                 "Assignment catalog changed after the job was enqueued",
+                error_type="permanent",
             )
+            self._log(
+                logging.ERROR,
+                "job.failed",
+                job_id,
+                status="failed",
+                error_code="config_changed",
+                duration_ms=self._duration_ms(job_id),
+            )
+            self._pop_meta(job_id)
             return
         try:
             analyzer = self._registry.create(running.analyzer_id)
@@ -293,8 +404,23 @@ class AnalysisJobExecutor:
                 job_id,
                 "analyzer_error",
                 f"{type(exc).__name__}: {exc}",
+                error_type="permanent",
             )
+            self._log(
+                logging.ERROR,
+                "job.failed",
+                job_id,
+                status="failed",
+                error_code="analyzer_error",
+                duration_ms=self._duration_ms(job_id),
+                analyzer_id=running.analyzer_id,
+            )
+            self._pop_meta(job_id)
             return
+        with self._state_lock:
+            meta = self._job_meta.get(job_id)
+            if meta is not None:
+                meta["analyzer_version"] = analyzer.analyzer_version
         cancellation = CancellationToken()
         token = cancellation if self._backend == "thread" else None
         try:
@@ -311,7 +437,18 @@ class AnalysisJobExecutor:
                 job_id,
                 "executor_error",
                 f"{type(exc).__name__}: {exc}",
+                error_type="transient",
             )
+            self._log(
+                logging.ERROR,
+                "job.failed",
+                job_id,
+                status="failed",
+                error_code="executor_error",
+                analyzer_version=analyzer.analyzer_version,
+                duration_ms=self._duration_ms(job_id),
+            )
+            self._pop_meta(job_id)
             return
         entry = _ActiveJob(
             future=future,
@@ -345,8 +482,17 @@ class AnalysisJobExecutor:
 
     def _timeout_active_job(self, job_id: str, entry: _ActiveJob) -> None:
         entry.deadline_handled = True
-        self._service.timeout_job(job_id, self._timeout_seconds)
+        timed_out = self._service.timeout_job(job_id, self._timeout_seconds)
         entry.cancellation.cancel()
+        if timed_out is not None:
+            self._log(
+                logging.WARNING,
+                "job.timed_out",
+                job_id,
+                status="timed_out",
+                error_code="timeout",
+                duration_ms=self._duration_ms(job_id),
+            )
 
     def _next_wait_timeout(self) -> float | None:
         with self._state_lock:
@@ -357,24 +503,137 @@ class AnalysisJobExecutor:
             return None
         return max(0.0, min(deadlines) - self._monotonic())
 
-    def _finish_job(self, job_id: str, future: Future[AnalysisReport]) -> None:
+    def _finish_job(self, job_id: str, future: Future[AnalysisReport]) -> AnalysisJob | None:
+        meta = self._pop_meta(job_id)
+        start = meta.get("started")
+        duration_ms = int((time.monotonic() - float(start)) * 1000) if start is not None else None
+        fields: dict[str, object] = {
+            "correlation_id": meta.get("correlation_id"),
+            "attempt_no": meta.get("attempt_no"),
+            "analyzer_id": meta.get("analyzer_id"),
+            "analyzer_version": meta.get("analyzer_version"),
+        }
         try:
             report = future.result()
-        except (FutureCancelledError, asyncio.CancelledError) as exc:
-            # Cancellation finalizes the job explicitly instead of being swallowed
-            # by the generic processing_error path.
-            self._service.cancel_job(job_id)
-            _ = exc
-            return
+        except (FutureCancelledError, asyncio.CancelledError):
+            final = self._service.cancel_job(job_id)
+            if final.status is JobStatus.CANCELLED:
+                self._log(
+                    logging.INFO,
+                    "job.cancelled",
+                    job_id,
+                    status="cancelled",
+                    error_code="cancelled",
+                    duration_ms=duration_ms,
+                    **_compatible(fields),
+                )
+            return None
         except Exception as exc:
-            code = "adapter_error" if isinstance(exc, AdapterExecutionError) else "execution_error"
-            self._service.fail_job(job_id, code, f"{type(exc).__name__}: {exc}")
-            return
+            if isinstance(exc, (TransientAnalyzerError, TimeoutError)):
+                failed = self._service.fail_job(
+                    job_id,
+                    "transient_error",
+                    f"{type(exc).__name__}: {exc}",
+                    error_type="transient",
+                )
+                self._log(
+                    logging.WARNING,
+                    "job.transient_failure",
+                    job_id,
+                    status="failed",
+                    error_code="transient_error",
+                    duration_ms=duration_ms,
+                    **_compatible(fields),
+                )
+                if failed is not None:
+                    retry = self._service.create_retry_job(job_id)
+                    if retry is not None:
+                        retry_index = max(1, self._service.retry_chain_length(retry) - 1)
+                        self._sleep(self._retry_policy.delay(retry_index, self._rng))
+                        self._log(
+                            logging.INFO,
+                            "job.requeued",
+                            job_id,
+                            status="queued",
+                            error_code="transient_error",
+                            requeued_job_id=retry.job_id,
+                            duration_ms=duration_ms,
+                            **_compatible(fields),
+                        )
+                        return retry
+                return None
+            code = (
+                "permanent_error"
+                if isinstance(exc, PermanentAnalyzerError)
+                else "adapter_error"
+                if isinstance(exc, AdapterExecutionError)
+                else "execution_error"
+            )
+            self._service.fail_job(
+                job_id,
+                code,
+                f"{type(exc).__name__}: {exc}",
+                error_type="permanent",
+            )
+            self._log(
+                logging.ERROR,
+                "job.failed",
+                job_id,
+                status="failed",
+                error_code=code,
+                duration_ms=duration_ms,
+                **_compatible(fields),
+            )
+            return None
         try:
-            self._service.complete_job(job_id, report)
+            completed = self._service.complete_job(job_id, report)
         except Exception as exc:
             self._service.fail_job(
                 job_id,
                 "persistence_error",
                 f"{type(exc).__name__}: {exc}",
+                error_type="transient",
             )
+            self._log(
+                logging.ERROR,
+                "job.persistence_error",
+                job_id,
+                status="failed",
+                error_code="persistence_error",
+                duration_ms=duration_ms,
+                **_compatible(fields),
+            )
+            return None
+        if completed is None:
+            current = self._service.get_job(job_id)
+            if current.status is not JobStatus.SUCCEEDED:
+                self._log(
+                    logging.INFO,
+                    "job.late_result_discarded",
+                    job_id,
+                    status=current.status.value,
+                    duration_ms=duration_ms,
+                    **_compatible(fields),
+                )
+            return None
+        self._log(
+            logging.INFO,
+            "job.completed",
+            job_id,
+            status="succeeded",
+            analyzer_version=report.analyzer_version,
+            analyzer_id=fields.get("analyzer_id"),  # type: ignore[arg-type]
+            duration_ms=duration_ms,
+            correlation_id=fields.get("correlation_id"),  # type: ignore[arg-type]
+            attempt_no=fields.get("attempt_no"),  # type: ignore[arg-type]
+        )
+        return None
+
+
+def _compatible(fields: dict[str, object]) -> dict[str, object]:
+    return {
+        "correlation_id": fields.get("correlation_id"),
+        "attempt_no": fields.get("attempt_no"),
+        "analyzer_id": fields.get("analyzer_id"),
+        "analyzer_version": fields.get("analyzer_version"),
+    }

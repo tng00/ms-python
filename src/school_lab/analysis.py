@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError as FutureCancelledError
 from datetime import UTC, datetime
 
-from school_lab.errors import UnknownAnalyzerError
+from school_lab.errors import AnalyzerExecutionError, UnknownAnalyzerError
 from school_lab.hashing import sha256_hex, submission_hash
 from school_lab.models import (
     AnalysisContext,
@@ -160,8 +160,7 @@ class AnalysisService:
             report = analyzer.analyze(submission, context)
             validate_report(report, submission)
             self._validate_identity(report, analyzer, context)
-        except (AsyncCancelledError, FutureCancelledError):
-            # Cancellation is a control-flow signal, never a processing_error report.
+        except (AsyncCancelledError, FutureCancelledError, AnalyzerExecutionError):
             raise
         except Exception as exc:
             return self._failure_report(submission, context, analyzer, analyzer_id, exc)

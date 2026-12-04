@@ -12,6 +12,7 @@ from school_lab.models import (
     Assignment,
     JobStatus,
     Submission,
+    TeacherDecision,
 )
 from school_lab.parser import parse_assignments
 
@@ -24,6 +25,7 @@ class InMemorySubmissionRepository:
         self._jobs: dict[str, AnalysisJob] = {}
         self._reports: dict[str, AnalysisReport] = {}
         self._idempotency: dict[str, tuple[str, str]] = {}
+        self._decisions: dict[str, TeacherDecision] = {}
         self._lock = threading.RLock()
 
     def get(self, submission_id: str) -> Submission | None:
@@ -44,6 +46,7 @@ class InMemorySubmissionRepository:
                 dict(self._jobs),
                 dict(self._reports),
                 dict(self._idempotency),
+                dict(self._decisions),
             )
             try:
                 yield
@@ -53,6 +56,7 @@ class InMemorySubmissionRepository:
                     self._jobs,
                     self._reports,
                     self._idempotency,
+                    self._decisions,
                 ) = snapshot
                 raise
 
@@ -111,6 +115,9 @@ class InMemorySubmissionRepository:
                 existing.config_hash,
                 existing.attempt_no,
                 existing.created_at,
+                existing.max_attempts,
+                existing.correlation_id,
+                existing.retry_of_job_id,
                 existing.mode,
                 existing.config_version,
             )
@@ -121,6 +128,9 @@ class InMemorySubmissionRepository:
                 job.config_hash,
                 job.attempt_no,
                 job.created_at,
+                job.max_attempts,
+                job.correlation_id,
+                job.retry_of_job_id,
                 job.mode,
                 job.config_version,
             )
@@ -179,6 +189,33 @@ class InMemorySubmissionRepository:
     def get_report(self, job_id: str) -> AnalysisReport | None:
         with self._lock:
             return self._reports.get(job_id)
+
+    def find_report(self, report_id: str) -> AnalysisReport | None:
+        with self._lock:
+            for report in self._reports.values():
+                if report.report_id == report_id:
+                    return report
+        return None
+
+    def save_teacher_decision(self, decision: TeacherDecision) -> None:
+        with self._lock:
+            if decision.decision_id in self._decisions:
+                raise ValueError(f"Teacher decision {decision.decision_id!r} already exists")
+            if self.find_report(decision.report_id) is None:
+                raise ValueError(f"Report {decision.report_id!r} does not exist")
+            self._decisions[decision.decision_id] = decision
+
+    def get_teacher_decision(self, decision_id: str) -> TeacherDecision | None:
+        with self._lock:
+            return self._decisions.get(decision_id)
+
+    def list_teacher_decisions_by_report(self, report_id: str) -> tuple[TeacherDecision, ...]:
+        with self._lock:
+            decisions = [
+                decision for decision in self._decisions.values() if decision.report_id == report_id
+            ]
+        decisions.sort(key=lambda decision: (decision.created_at, decision.decision_id))
+        return tuple(decisions)
 
     @staticmethod
     def _validate_report_matches_job(job: AnalysisJob, report: AnalysisReport) -> None:

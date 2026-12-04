@@ -12,14 +12,18 @@ from school_lab.acceptance import AcceptanceService, AcceptanceStatus
 from school_lab.analysis import AnalysisService
 from school_lab.analyzers import build_default_registry
 from school_lab.errors import (
+    AnalyzerExecutionError,
     DomainError,
     QueueFullError,
     SchemaError,
     UnknownAssignmentError,
 )
+from school_lab.jobs.diagnostics import build_diagnostics
 from school_lab.jobs.executor import AnalysisJobExecutor
+from school_lab.jobs.retry import RetryPolicy
 from school_lab.jobs.service import JobEnqueueResult, JobService
 from school_lab.models import AnalysisContext, AnalysisJob, AnalysisReport, JobStatus
+from school_lab.observability import configure_logging
 from school_lab.parser import parse_submission
 from school_lab.ports import StateRepository
 from school_lab.repositories import (
@@ -139,6 +143,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default="thread",
         help="Executor backend for stored jobs (default: thread)",
     )
+    analyze_parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=3,
+        help="Maximum attempts for transient failures (default: 3)",
+    )
 
     submit_parser = subparsers.add_parser(
         "submit",
@@ -199,6 +209,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to assignments.json",
     )
     report_parser.add_argument("--job-id", required=True, help="Job identifier")
+
+    diagnostics_parser = subparsers.add_parser(
+        "diagnostics",
+        help="Generate a diagnostic summary from the durable job journal",
+    )
+    diagnostics_parser.add_argument("--db", type=Path, required=True, help="SQLite state database")
+    diagnostics_parser.add_argument("--output", type=Path, help="Write the JSON summary to a file")
+
+    recover_parser = subparsers.add_parser(
+        "recover",
+        help="Reconcile interrupted jobs after a restart",
+    )
+    recover_parser.add_argument("--db", type=Path, required=True, help="SQLite state database")
+    recover_parser.add_argument(
+        "--assignments",
+        type=Path,
+        required=True,
+        help="Path to assignments.json",
+    )
+    recover_parser.add_argument(
+        "--retry",
+        action="store_true",
+        help="Requeue interrupted attempts when max_attempts allows it",
+    )
 
     similarity_parser = subparsers.add_parser(
         "similarity",
@@ -281,6 +315,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--db",
         type=Path,
         help="Optional SQLite state database for durable batch history",
+    )
+    batch_parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=3,
+        help="Maximum attempts for transient failures (default: 3)",
     )
     return parser
 
@@ -375,6 +415,60 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _latest_jobs(jobs: Sequence[AnalysisJob]) -> tuple[AnalysisJob, ...]:
+    latest: dict[tuple[str, str, str], AnalysisJob] = {}
+    for job in jobs:
+        key = (job.submission_id, job.analyzer_id, job.config_hash)
+        current = latest.get(key)
+        if current is None or job.attempt_no >= current.attempt_no:
+            latest[key] = job
+    return tuple(latest.values())
+
+
+def _cmd_diagnostics(args: argparse.Namespace) -> int:
+    try:
+        repository = SQLiteStateRepository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _print_error(f"Cannot open state database: {exc}")
+        return 2
+    try:
+        payload = build_diagnostics(repository)
+    finally:
+        repository.close()
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+def _cmd_recover(args: argparse.Namespace) -> int:
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    try:
+        repository = SQLiteStateRepository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _print_error(f"Cannot open state database: {exc}")
+        return 2
+    registry = build_default_registry()
+    try:
+        service = JobService(repository, catalog, registry)
+        recovered = service.recover_incomplete_jobs(retry_transient=args.retry)
+        payload = {
+            "recovered": [asdict(job) for job in recovered],
+            "diagnostics": build_diagnostics(repository),
+        }
+    except DomainError as exc:
+        _print_error(str(exc))
+        return 2
+    finally:
+        repository.close()
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_persistent_analyze(args: argparse.Namespace) -> int:
     if args.path is not None:
         _print_error("A path cannot be combined with persistent job mode")
@@ -412,14 +506,16 @@ def _cmd_persistent_analyze(args: argparse.Namespace) -> int:
             catalog,
             registry,
             queue_limit=args.queue_limit,
+            max_attempts=args.max_attempts,
         )
-        recovered = service.recover_incomplete_jobs()
+        recovered = service.recover_incomplete_jobs(retry_transient=True)
         executor = AnalysisJobExecutor(
             service,
             registry,
             concurrency_limit=args.concurrency_limit,
             timeout_seconds=args.timeout,
             backend=args.executor,
+            retry_policy=RetryPolicy(max_attempts=args.max_attempts),
         )
         with executor:
             if args.job_id is not None:
@@ -453,7 +549,8 @@ def _cmd_persistent_analyze(args: argparse.Namespace) -> int:
         "recovered": [asdict(job) for job in recovered],
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0 if all(job.status is JobStatus.SUCCEEDED for job in jobs) else 1
+    latest = _latest_jobs(jobs)
+    return 0 if all(job.status is JobStatus.SUCCEEDED for job in latest) else 1
 
 
 def _cmd_import(args: argparse.Namespace) -> int:
@@ -532,7 +629,13 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
                     continue
                 context = AnalysisContext(assignment=assignment)
                 for analyzer_id in selected:
-                    reports.append(service.analyze(submission, context, analyzer_id))
+                    try:
+                        reports.append(service.analyze(submission, context, analyzer_id))
+                    except AnalyzerExecutionError as exc:
+                        errors.append(
+                            f"line {record.line}: {type(exc).__name__}: "
+                            f"analyzer {analyzer_id}: {exc}"
+                        )
     except OSError as exc:
         print(f"Cannot read submissions: {exc}", file=sys.stderr)
         return 2
@@ -608,6 +711,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 catalog,
                 registry,
                 queue_limit=args.queue_limit,
+                max_attempts=args.max_attempts,
             )
             executor = AnalysisJobExecutor(
                 service,
@@ -615,11 +719,12 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 concurrency_limit=args.concurrency_limit,
                 timeout_seconds=args.timeout,
                 backend=args.executor,
+                retry_policy=RetryPolicy(max_attempts=args.max_attempts),
             )
         except ValueError as exc:
             print(f"Invalid executor configuration: {exc}", file=sys.stderr)
             return 2
-        service.recover_incomplete_jobs()
+        service.recover_incomplete_jobs(retry_transient=True)
 
         acceptance = AcceptanceService(service.repository, catalog)
         accepted_ids: list[str] = []
@@ -691,11 +796,15 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     for error in errors:
         print(error, file=sys.stderr)
-    failed = any(job.status is not JobStatus.SUCCEEDED for job in final_jobs)
+    failed = any(job.status is not JobStatus.SUCCEEDED for job in _latest_jobs(final_jobs))
     return 1 if errors or rejected or failed else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import os
+
+    if os.environ.get("SCHOOL_LAB_LOG"):
+        configure_logging()
     parser = _build_parser()
     args = parser.parse_args(argv)
     if args.command == "import":
@@ -712,6 +821,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_status(args)
     if args.command == "report":
         return _cmd_report(args)
+    if args.command == "diagnostics":
+        return _cmd_diagnostics(args)
+    if args.command == "recover":
+        return _cmd_recover(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

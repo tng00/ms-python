@@ -1,6 +1,7 @@
 """Immutable domain models shared by intake, storage, and analysis."""
 
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
@@ -62,6 +63,39 @@ class AnalysisReport:
     review_required: bool
 
 
+TEACHER_OUTCOMES = frozenset({"no_issue", "needs_clarification", "policy_violation"})
+
+
+@dataclass(frozen=True, slots=True)
+class TeacherDecision:
+    decision_id: str
+    report_id: str
+    teacher_id: str
+    outcome: Literal["no_issue", "needs_clarification", "policy_violation"]
+    rationale: str | None
+    created_at: str
+
+    def __post_init__(self) -> None:
+        for field_name in ("decision_id", "report_id", "teacher_id", "created_at"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{field_name} must be a non-empty string")
+        if self.outcome not in TEACHER_OUTCOMES:
+            raise ValueError(f"Unknown teacher decision outcome {self.outcome!r}")
+        if self.rationale is not None and not isinstance(self.rationale, str):
+            raise ValueError("rationale must be a string or null")
+        if self.outcome == "policy_violation" and (
+            self.rationale is None or not self.rationale.strip()
+        ):
+            raise ValueError("rationale must be non-empty when outcome is policy_violation")
+        try:
+            parsed = datetime.fromisoformat(self.created_at)
+        except ValueError as exc:
+            raise ValueError("created_at must be an ISO 8601 timestamp") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("created_at must include a timezone offset")
+
+
 class JobStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -95,6 +129,10 @@ class AnalysisJob:
     finished_at: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    max_attempts: int = 3
+    correlation_id: str = ""
+    error_type: Literal["permanent", "transient"] | None = None
+    retry_of_job_id: str | None = None
     mode: Literal["baseline", "stub"] = "baseline"
     config_version: str = "1"
 
@@ -114,6 +152,14 @@ class AnalysisJob:
             raise ValueError("attempt_no must be an integer")
         if self.attempt_no < 1:
             raise ValueError("attempt_no must be at least 1")
+        if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
+            raise ValueError("max_attempts must be an integer")
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if not isinstance(self.correlation_id, str):
+            raise ValueError("correlation_id must be a string")
+        if self.error_type not in {None, "permanent", "transient"}:
+            raise ValueError(f"Unknown error_type {self.error_type!r}")
         try:
             status = JobStatus(self.status)
         except ValueError as exc:

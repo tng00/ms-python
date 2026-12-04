@@ -105,3 +105,19 @@ class ReportNotAvailableError(DomainError):
             "job_id",
             f"Report for job {job_id!r} is not available (status={status})",
         )
+
+
+class AnalyzerExecutionError(RuntimeError):
+    """Base class for analyzer failures whose retry semantics are explicit."""
+
+
+class PermanentAnalyzerError(AnalyzerExecutionError):
+    """Analyzer failure caused by invalid input or configuration; never retried."""
+
+
+class TransientAnalyzerError(AnalyzerExecutionError):
+    """Analyzer failure caused by temporary unavailability; retried with a limit."""
+
+
+class DependencyUnavailableError(TransientAnalyzerError):
+    """External dependency (for example a model service) is temporarily unavailable."""

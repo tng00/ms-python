@@ -13,7 +13,16 @@ from school_lab.analysis import (
     validate_report,
 )
 from school_lab.analyzers import LengthAnalyzer, TemplateAnalyzer, build_default_registry
-from school_lab.errors import DomainError, ErrorCode, ErrorInfo, SchemaError
+from school_lab.errors import (
+    AnalyzerExecutionError,
+    DependencyUnavailableError,
+    DomainError,
+    ErrorCode,
+    ErrorInfo,
+    PermanentAnalyzerError,
+    SchemaError,
+    TransientAnalyzerError,
+)
 from school_lab.hashing import sha256_hex, submission_hash
 from school_lab.jobs import (
     AnalysisJobExecutor,
@@ -21,6 +30,8 @@ from school_lab.jobs import (
     ControlledAnalyzer,
     JobEnqueueResult,
     JobService,
+    RetryPolicy,
+    build_diagnostics,
 )
 from school_lab.models import (
     TERMINAL_JOB_STATUSES,
@@ -33,6 +44,7 @@ from school_lab.models import (
     Finding,
     JobStatus,
     Submission,
+    TeacherDecision,
 )
 from school_lab.parser import parse_assignments, parse_submission
 from school_lab.sqlite_state import SQLiteStateRepository
@@ -48,10 +60,12 @@ __all__ = [
     "AnalysisJobExecutor",
     "AnalysisReport",
     "AnalysisService",
+    "AnalyzerExecutionError",
     "AnalyzerRegistry",
     "Assignment",
     "CancellationToken",
     "ControlledAnalyzer",
+    "DependencyUnavailableError",
     "DomainError",
     "ErrorCode",
     "ErrorInfo",
@@ -62,11 +76,16 @@ __all__ = [
     "JobService",
     "JobStatus",
     "LengthAnalyzer",
+    "PermanentAnalyzerError",
+    "RetryPolicy",
     "SQLiteStateRepository",
     "SchemaError",
     "Submission",
+    "TeacherDecision",
     "TemplateAnalyzer",
+    "TransientAnalyzerError",
     "build_default_registry",
+    "build_diagnostics",
     "build_report",
     "parse_assignments",
     "parse_submission",
