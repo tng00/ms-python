@@ -7,7 +7,11 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError as FutureCancelledError
 from datetime import UTC, datetime
 
-from school_lab.errors import AnalyzerExecutionError, UnknownAnalyzerError
+from school_lab.errors import (
+    AnalyzerExecutionError,
+    TransientAnalyzerError,
+    UnknownAnalyzerError,
+)
 from school_lab.hashing import sha256_hex, submission_hash
 from school_lab.models import (
     AnalysisContext,
@@ -142,6 +146,11 @@ class AnalyzerRegistry:
     def ids(self) -> tuple[str, ...]:
         return tuple(self._factories)
 
+    def unregister(self, analyzer_id: str) -> None:
+        if analyzer_id not in self._factories:
+            raise UnknownAnalyzerError(analyzer_id)
+        del self._factories[analyzer_id]
+
 
 class AnalysisService:
     """Selects analyzers from the registry and validates every returned report."""
@@ -160,8 +169,14 @@ class AnalysisService:
             report = analyzer.analyze(submission, context)
             validate_report(report, submission)
             self._validate_identity(report, analyzer, context)
-        except (AsyncCancelledError, FutureCancelledError, AnalyzerExecutionError):
+        except (
+            AsyncCancelledError,
+            FutureCancelledError,
+            AnalyzerExecutionError,
+        ):
             raise
+        except TimeoutError as exc:
+            raise TransientAnalyzerError(f"{type(exc).__name__}: {exc}") from exc
         except Exception as exc:
             return self._failure_report(submission, context, analyzer, analyzer_id, exc)
         return report

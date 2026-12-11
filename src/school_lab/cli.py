@@ -2,15 +2,18 @@
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
+import uuid
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
 from school_lab.acceptance import AcceptanceService, AcceptanceStatus
-from school_lab.analysis import AnalysisService
+from school_lab.analysis import AnalysisService, AnalyzerRegistry
 from school_lab.analyzers import build_default_registry
+from school_lab.backup import backup_database, restore_database
 from school_lab.errors import (
     AnalyzerExecutionError,
     DomainError,
@@ -25,6 +28,7 @@ from school_lab.jobs.service import JobEnqueueResult, JobService
 from school_lab.models import AnalysisContext, AnalysisJob, AnalysisReport, JobStatus
 from school_lab.observability import configure_logging
 from school_lab.parser import parse_submission
+from school_lab.plugins import PluginLoadError, load_plugins_config
 from school_lab.ports import StateRepository
 from school_lab.repositories import (
     InMemoryAssignmentCatalog,
@@ -149,6 +153,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=3,
         help="Maximum attempts for transient failures (default: 3)",
     )
+    analyze_parser.add_argument(
+        "--plugins",
+        type=Path,
+        help="JSON config listing Python plugin files to register",
+    )
 
     submit_parser = subparsers.add_parser(
         "submit",
@@ -209,6 +218,45 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to assignments.json",
     )
     report_parser.add_argument("--job-id", required=True, help="Job identifier")
+
+    decision_parser = subparsers.add_parser(
+        "decision",
+        help="Record, retrieve, or list human teacher decisions on reports",
+    )
+    decision_parser.add_argument("--db", type=Path, required=True, help="SQLite state database")
+    decision_parser.add_argument(
+        "--assignments",
+        type=Path,
+        required=True,
+        help="Path to assignments.json",
+    )
+    decision_parser.add_argument("--report-id", help="Report identifier")
+    decision_parser.add_argument("--teacher-id", help="Teacher identifier (e.g. t-001)")
+    decision_parser.add_argument(
+        "--outcome",
+        choices=("no_issue", "needs_clarification", "policy_violation"),
+        help="Decision outcome",
+    )
+    decision_parser.add_argument(
+        "--rationale",
+        help="Required and non-empty when outcome is policy_violation",
+    )
+    decision_parser.add_argument("--decision-id", help="Retrieve an existing decision by id")
+    decision_parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List the decision history for --report-id",
+    )
+
+    backup_parser = subparsers.add_parser("backup", help="Create a SQLite state backup")
+    backup_parser.add_argument("--db", type=Path, required=True, help="SQLite state database")
+    backup_parser.add_argument("--output", type=Path, required=True, help="Backup file path")
+
+    restore_parser = subparsers.add_parser("restore", help="Restore a SQLite state backup")
+    restore_parser.add_argument(
+        "--db", type=Path, required=True, help="Destination SQLite database"
+    )
+    restore_parser.add_argument("--input", type=Path, required=True, help="Backup file path")
 
     diagnostics_parser = subparsers.add_parser(
         "diagnostics",
@@ -322,6 +370,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=3,
         help="Maximum attempts for transient failures (default: 3)",
     )
+    batch_parser.add_argument(
+        "--plugins",
+        type=Path,
+        help="JSON config listing Python plugin files to register",
+    )
     return parser
 
 
@@ -331,6 +384,18 @@ def _load_catalog(path: Path) -> tuple[InMemoryAssignmentCatalog | None, int]:
     except (OSError, json.JSONDecodeError, DomainError) as exc:
         print(f"Cannot load assignments: {exc}", file=sys.stderr)
         return None, 2
+
+
+def _registry_with_plugins(path: Path | None) -> tuple[AnalyzerRegistry | None, int]:
+    registry = build_default_registry()
+    if path is None:
+        return registry, 0
+    try:
+        load_plugins_config(path, registry)
+    except PluginLoadError as exc:
+        print(f"Cannot load plugins: {exc}", file=sys.stderr)
+        return None, 2
+    return registry, 0
 
 
 def _open_repository(path: Path | None) -> StateRepository:
@@ -415,6 +480,73 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_decision(args: argparse.Namespace) -> int:
+    catalog, status = _load_catalog(args.assignments)
+    if catalog is None:
+        return status
+    try:
+        repository = SQLiteStateRepository(args.db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        _print_error(f"Cannot open state database: {exc}")
+        return 2
+    try:
+        service = JobService(repository, catalog, build_default_registry())
+        if args.list:
+            if args.report_id is None:
+                _print_error("--report-id is required with --list")
+                return 2
+            decisions = service.list_teacher_decisions_by_report(args.report_id)
+            payload: object = {
+                "report_id": args.report_id,
+                "decisions": [asdict(item) for item in decisions],
+            }
+        elif args.decision_id is not None:
+            decision = service.get_teacher_decision(args.decision_id)
+            if decision is None:
+                _print_error(f"Decision {args.decision_id!r} not found")
+                return 2
+            payload = asdict(decision)
+        else:
+            if args.report_id is None or args.teacher_id is None or args.outcome is None:
+                _print_error("--report-id, --teacher-id and --outcome are required to create")
+                return 2
+            created = service.create_teacher_decision(
+                decision_id=f"decision-{uuid.uuid4()}",
+                report_id=args.report_id,
+                teacher_id=args.teacher_id,
+                outcome=args.outcome,
+                rationale=args.rationale,
+            )
+            payload = asdict(created)
+    except (DomainError, ValueError) as exc:
+        _print_error(str(exc))
+        return 2
+    finally:
+        repository.close()
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    try:
+        output = backup_database(args.db, args.output)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _print_error(f"Cannot create backup: {exc}")
+        return 2
+    print(json.dumps({"source": str(args.db), "backup": str(output)}, ensure_ascii=False))
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    try:
+        output = restore_database(args.input, args.db)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _print_error(f"Cannot restore backup: {exc}")
+        return 2
+    print(json.dumps({"backup": str(args.input), "restored": str(output)}, ensure_ascii=False))
+    return 0
+
+
 def _latest_jobs(jobs: Sequence[AnalysisJob]) -> tuple[AnalysisJob, ...]:
     latest: dict[tuple[str, str, str], AnalysisJob] = {}
     for job in jobs:
@@ -486,7 +618,9 @@ def _cmd_persistent_analyze(args: argparse.Namespace) -> int:
     catalog, status = _load_catalog(args.assignments)
     if catalog is None:
         return status
-    registry = build_default_registry()
+    registry, status = _registry_with_plugins(args.plugins)
+    if registry is None:
+        return status
     selected = tuple(args.analyzers) if args.analyzers else registry.ids()
     unknown = [analyzer_id for analyzer_id in selected if analyzer_id not in registry.ids()]
     if unknown:
@@ -515,7 +649,7 @@ def _cmd_persistent_analyze(args: argparse.Namespace) -> int:
             concurrency_limit=args.concurrency_limit,
             timeout_seconds=args.timeout,
             backend=args.executor,
-            retry_policy=RetryPolicy(max_attempts=args.max_attempts),
+            retry_policy=RetryPolicy(),
         )
         with executor:
             if args.job_id is not None:
@@ -586,7 +720,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     catalog, status = _load_catalog(args.assignments)
     if catalog is None:
         return status
-    registry = build_default_registry()
+    registry, status = _registry_with_plugins(args.plugins)
+    if registry is None:
+        return status
     selected = tuple(args.analyzers) if args.analyzers else registry.ids()
     known = registry.ids()
     unknown = [analyzer_id for analyzer_id in selected if analyzer_id not in known]
@@ -693,7 +829,9 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     catalog, status = _load_catalog(args.assignments)
     if catalog is None:
         return status
-    registry = build_default_registry()
+    registry, status = _registry_with_plugins(args.plugins)
+    if registry is None:
+        return status
     selected = tuple(args.analyzers) if args.analyzers else registry.ids()
     unknown = [analyzer_id for analyzer_id in selected if analyzer_id not in registry.ids()]
     if unknown:
@@ -719,7 +857,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 concurrency_limit=args.concurrency_limit,
                 timeout_seconds=args.timeout,
                 backend=args.executor,
-                retry_policy=RetryPolicy(max_attempts=args.max_attempts),
+                retry_policy=RetryPolicy(),
             )
         except ValueError as exc:
             print(f"Invalid executor configuration: {exc}", file=sys.stderr)
@@ -801,8 +939,6 @@ def _cmd_batch(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    import os
-
     if os.environ.get("SCHOOL_LAB_LOG"):
         configure_logging()
     parser = _build_parser()
@@ -821,6 +957,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_status(args)
     if args.command == "report":
         return _cmd_report(args)
+    if args.command == "decision":
+        return _cmd_decision(args)
+    if args.command == "backup":
+        return _cmd_backup(args)
+    if args.command == "restore":
+        return _cmd_restore(args)
     if args.command == "diagnostics":
         return _cmd_diagnostics(args)
     if args.command == "recover":

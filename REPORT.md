@@ -1,16 +1,17 @@
-# Отчёт по лабораторным работам №1–№3
+# Отчёт по лабораторным работам №1–№4
 
 ## Траектория
 
-Python Core — основной уровень. Углубление не выбиралось. ИИ-модель в решение не подключена: все анализаторы, similarity-конвейер, evaluation, benchmark и управляемые задания детерминированны и используют только стандартную библиотеку Python. Поэтому условная проверка ИИ-валидации (ответа внешней модели) не применима; использование ИИ как вспомогательного инструмента разработки описано в `AI_USAGE.md`.
+Python Core — основной уровень. Углубление не выбиралось. ИИ-модель и HTTP-API в решение не подключены: все анализаторы, similarity-конвейер, evaluation, benchmark, управляемые задания, повторы и восстановление детерминированны и используют только стандартную библиотеку Python. Поэтому условные проверки ИИ-валидации и HTTP-доступа не применимы; границы модели доступа и анализаторов указаны в ограничениях. Использование ИИ как вспомогательного инструмента разработки описано в `AI_USAGE.md`.
 
 ## Git
 
-- Ветка: `lab-3`.
-- Коммит этапа А лабораторной №3: `feat: lab 3 stage A` (хэш `aed83ce`), тег `lab-3-stage-a`.
-- Финальный коммит: `feat: lab 3`, тег `lab-3`.
-- Лабораторная №2 сохранена в ветке/теге `lab-2` (`690957a` — stage A, `e232b0c` — final).
-- Лабораторная №1 сохранена в ветке/теге `lab-1` (`9abbc23` — stage A, `cc9f669` — final).
+- Ветка: `lab-4`, создана от финального `lab-3`; все изменения ЛР1–3 унаследованы.
+- Коммит этапа А лабораторной №4: `feat: lab 4 stage A`, тег `lab-4-stage-a`.
+- Финальный коммит: `feat: lab 4`, теги `lab-4` и `release-1.0`.
+- Лабораторная №3 сохранена в ветке/теге `lab-3`; лабораторная №2 — `lab-2`; лабораторная №1 — `lab-1`.
+- Промежуточные теги: `lab-1-stage-a`, `lab-2-stage-a`, `lab-3-stage-a`, `lab-4-stage-a`.
+- Промпты в `tasks/` не отслеживаются и исключены через `.gitignore`.
 
 ## Выполненные требования лабораторной №1
 
@@ -158,6 +159,69 @@ Python Core — основной уровень. Углубление не вы�
 - **Ошибка захвата SQLite.** `test_sqlite_failed_begin_does_not_leak_transaction_depth`: после `OperationalError` на `BEGIN IMMEDIATE` глубина транзакции остаётся нулевой, последующая транзакция корректно откатывается.
 - **Event loop.** `test_async_entrypoint_keeps_event_loop_responsive_under_cpu_work`: heartbeat тикает, пока CPU-bound анализатор занят.
 
+## Выполненные требования лабораторной №4
+
+### Этап A: отказы, повторы, восстановление и журналы
+
+- Классификация ошибок вынесена в явные классы `PermanentAnalyzerError`, `TransientAnalyzerError`, `DependencyUnavailableError`; `AnalysisService` не превращает их в `processing_error`, а пробрасывает в executor. `TimeoutError`, возникший внутри анализатора, преобразуется в `TransientAnalyzerError` и повторяется; Permanent-ошибки и обычные ошибки адаптера не повторяются. Дедлайн executor'а переводит задание в терминальный `timed_out` и автоматически не повторяется.
+- `RetryPolicy` задаёт только `base_delay`, `factor`, `jitter`; лимит `max_attempts` хранится в `AnalysisJob` и `JobService`, а генератор случайных чисел внедряется в executor. Новая попытка оформляется отдельным `AnalysisJob` (`attempt_no+1`, `retry_of_job_id`), исходное задание остаётся в истории со статусом `failed`; для одного `job_id` хранится не более одного канонического отчёта. Backoff планируется по времени в очереди ожидания и не блокирует координатор: другие задания, отмена и дедлайны обрабатываются во время задержки.
+- `create_retry_job` проверяет `max_attempts` и `queue_limit`; автоповторы и `recover --retry` не могут превысить лимит очереди. Если очередь заполнена, retry не создаётся, а failed-задание остаётся в диагностике для ручного разбора.
+- `JobService.complete_job` идемпотентен: повтор с тем же отчётом возвращает уже завершённое задание и не создаёт дубль; поздний результат после тайм-аута отбрасывается. Ошибка сохранения отчёта по-прежнему откатывает статус `succeeded` в рамках транзакции.
+- Восстановление после перезапуска: `running` с сохранённым отчётом примиряется в `succeeded` (сбой после сохранения до подтверждения), `running` без отчёта переводится в `failed/interrupted` с `error_type="transient"` и при `recover --retry` получает новую `queued`-попытку (сбой после вычисления до сохранения) при наличии места в очереди; `queued` остаётся ожидающим. `status` и `report` только читают состояние и не запускают восстановление.
+- SQLite-схема версии 2: добавлены `max_attempts`, `correlation_id`, `error_type`, `retry_of_job_id` и таблица `teacher_decisions`; реализована миграция существующей БД версии 1 через `ALTER TABLE` без потери данных.
+- Структурированные JSON-журналы: `observability.JsonFormatter` выводит allow-list полей (`correlation_id`, `job_id`, `attempt_no`, `status`, `duration_ms`, `error_code`, `analyzer_version`, `analyzer_id`), не включает код/текст сдачи и сообщения исключений; включаются переменной `SCHOOL_LAB_LOG=1`.
+- `diagnostics` строит сводку по журналу: статусы, ошибки, число повторов, суммарное/максимальное время, `completed_job_ids`, список `failed_jobs` с `manual_review_required=true` только у финальной failed-попытки без следующего retry (промежуточные попытки получают `false`).
+
+| Сценарий отказа / эксперимента | Наблюдаемый результат | Проверка |
+|---|---|---|
+| Временный сбой 2 раза, затем успех (`max_attempts=3`) | 3 задания: `failed`, `failed`, `succeeded`; 2 повтора; отчёт только у последнего; расчёт задержки вызван для попыток 1 и 2, backoff не блокирует другие задания | `test_transient_failure_retries_with_limit_and_preserves_history`, `test_backoff_does_not_block_other_queued_jobs` |
+| Исчерпание повторов (`DependencyUnavailableError`, `max_attempts=2`) | 2 `failed` задания, 1 повтор, отчётов нет; в диагностике `manual_review_required=true` только у финальной попытки | `test_exhausted_transient_retries_end_with_failed_job` |
+| `TimeoutError` из анализатора | ошибка классифицируется как transient, создаётся retry, вторая попытка succeeds | `test_analyzer_timeout_error_is_retried_as_transient` |
+| Переполненная очередь при retry/recovery | retry не создаётся, число `queued` не превышает `queue_limit`, исходный failed сохраняется | `test_retry_respects_queue_limit_when_other_jobs_wait`, `test_recovery_retry_respects_queue_limit` |
+| Отмена queued-retry во время backoff | задание становится `cancelled`, ожидание прерывается, адаптер повторно не вызывается | `test_queued_retry_can_be_cancelled_during_backoff` |
+| Ошибка регистрации plugin | частично зарегистрированные анализаторы откатываются, реестр не меняется | `test_plugin_registration_failure_rolls_back_partial_analyzers` |
+| Permanent-ошибка | 1 задание `failed/permanent_error`, повторов и отчёта нет | `test_permanent_error_is_not_retried` |
+| Сбой после вычисления до сохранения | восстановление даёт `failed/interrupted`, новую `queued`-попытку с `attempt_no=2`; успешна только новая попытка | `test_recovery_after_compute_before_save_requeues_new_attempt` |
+| Сбой после сохранения до подтверждения | восстановление примиряет `running` в `succeeded`, дубля отчёта и новых заданий нет | `test_recovery_after_save_before_confirmation_reconciles_without_duplicate` |
+| Повторная запись результата | повторный `complete_job` возвращает то же задание, в БД один отчёт | `test_repeated_result_write_is_idempotent` |
+| Секреты/код в журналах | JSON-запись `job.completed` содержит все обязательные поля; `TOP-SECRET-TOKEN` и код сдачи отсутствуют | `test_structured_logs_include_required_fields_and_no_submission_code` |
+| Миграция БД | БД с `user_version=1` открывается, получает колонки v2 и таблицу решений; старая строка читается с `max_attempts=3` | `test_sqlite_v1_database_is_migrated_to_current_schema` |
+
+### Этап B: TeacherDecision, plugin API и релиз
+
+- `TeacherDecision` — отдельная неизменяемая модель (`decision_id`, `report_id`, `teacher_id`, `outcome`, `rationale`, `created_at`), с runtime-проверкой `outcome`, непустых идентификаторов, ISO-времени с зоной и обязательного непустого `rationale` при `policy_violation`. Хранится в in-memory и SQLite репозиториях одинаково; анализатор не имеет доступа к её созданию.
+- CLI `decision` создаёт решение, получает по `decision_id` и выводит историю по `report_id`; несколько решений разных преподавателей по одному отчёту сохраняются, `AnalysisReport` не изменяется.
+- Plugin API: plugin-файл определяет `register(registry)`; конфиг — JSON-массив путей относительно файла конфигурации. Добавлены примеры `examples/plugins/word_count.py` и `examples/plugins/failing.py`, конфигурации `config/plugins.json` и `config/plugins-with-failure.json`, флаг `--plugins` для `analyze`/`batch`. В интеграционном сценарии падающий plugin даёт 2 `failed/adapter_error` задания без отчётов, а `length` и `word-count` для тех же сдач завершаются `succeeded` с отчётами.
+- Backup/restore реализованы через SQLite online backup API с `PRAGMA integrity_check`; команды `backup` и `restore`, round-trip проверен тестом.
+- Сборка wheel: `poetry build` создаёт `dist/school_lab-1.0.0-py3-none-any.whl` и sdist; версия пакета `1.0.0`; релизный тег `release-1.0`.
+- Проверка в чистом окружении выполнена локально в отдельном `venv` вне исходного каталога: wheel установлен, скопированы только `data/`, `config/`, `examples/`; установленная команда `school-lab` выполнила `import`, `submit`, `analyze --db`, `batch --plugins config/plugins-with-failure.json` (6 заданий: 4 `succeeded`, 2 `failed`, код возврата 1), `backup`, `restore` и `diagnostics` (1 задание `succeeded` в восстановленной БД). Независимый второй проверяющий не привлекался — это ограничение учебного выполнения.
+
+### Обязательные проверки лабораторной №4
+
+- **Две crash-точки:** тесты `test_recovery_after_compute_before_save_requeues_new_attempt` и `test_recovery_after_save_before_confirmation_reconciles_without_duplicate`.
+- **Исчерпание повторов:** `test_exhausted_transient_retries_end_with_failed_job`.
+- **Permanent-ошибка:** `test_permanent_error_is_not_retried`.
+- **Недоступная зависимость:** `DependencyUnavailableError` в тесте исчерпания; результат — явный `failed` и `manual_review_required=true` у финальной попытки без retry.
+- **Повторная запись результата:** `test_repeated_result_write_is_idempotent`.
+- **Секреты в логах:** `test_structured_logs_include_required_fields_and_no_submission_code` и CLI-тест JSON-журналов.
+- **Анализатор не создаёт TeacherDecision:** `test_analyzer_does_not_create_teacher_decision`.
+- **История решений и rationale:** `test_teacher_decisions_are_separate_history`, `test_policy_violation_requires_non_blank_rationale`, CLI-сценарий с двумя преподавателями.
+- **Plugin-изоляция:** `test_cli_failing_plugin_does_not_break_other_jobs`, unit-тесты загрузки plugin.
+- **Восстановление, диагностика, backup/restore:** `test_cli_recovery_diagnostics_backup_and_restore`, `test_sqlite_backup_and_restore_round_trip`.
+- **HTTP-проверки:** не применимы, HTTP-API не выбирался (Core CLI).
+- **LLM-проверки:** не применимы, внешняя модель не подключена; недоступность зависимости смоделирована исключением и ручным разбором.
+- **Чистое окружение:** локальная проверка wheel в отдельном `venv` выполнена; требование о независимом втором студенте/преподавателе формально не выполнено и зафиксировано в ограничениях.
+
+### Демонстрация защиты лабораторной №4
+
+1. Показать постоянную ошибку (неверный вход/plugin) — одного запуска достаточно, повторов нет.
+2. Показать временный сбой с `max_attempts=3`: в истории три задания, отчёт только у успешного, в логах есть `correlation_id`, `attempt_no`, `duration_ms`, `error_code`.
+3. Смоделировать `running` без отчёта, выполнить `recover --retry`, затем `analyze --all-queued`: появляется новая попытка, старая остаётся `failed/interrupted`.
+4. Смоделировать `running` с отчётом, выполнить `recover`: задание становится `succeeded` без второго отчёта.
+5. Выполнить демо-цепочку `submit → analyze --db → report → decision` двумя преподавателями, показать историю решений и неизменность отчёта; объяснить, что `policy_violation` без rationale отклоняется.
+6. Запустить `batch` с `config/plugins-with-failure.json`: падающий plugin не портит остальные задания.
+7. Показать `diagnostics`, `backup`/`restore`, установку wheel в чистом `venv` и тег `release-1.0`.
+
 ## Обязательные проверки лабораторных №1–2
 
 - **Идентичный код:** `exact_copy` даёт score 1.0 у token и AST; evidence ограничен и лежит в диапазонах строк; тесты `test_exact_copy_has_maximum_similarity_and_bounded_evidence`, `test_exact_copy_ast_has_maximum_similarity`, `test_corpus_pairs_have_expected_similarity_acceptance`.
@@ -192,17 +256,31 @@ poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.j
 poetry run school-lab status --db data/lab3.db --assignments data/assignments.json
 poetry run school-lab report --db data/lab3.db --assignments data/assignments.json --job-id <job-id>
 poetry run school-lab batch data/submissions.jsonl --assignments data/assignments.json --analyzer length --concurrency-limit 2 --queue-limit 10
+# Лабораторная №4
+$env:SCHOOL_LAB_LOG = "1"
+poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.json --submission-id sub-001 --analyzer length --max-attempts 3
+poetry run school-lab recover --db data/lab3.db --assignments data/assignments.json --retry
+poetry run school-lab diagnostics --db data/lab3.db --output reports/lab4/diagnostics.json
+poetry run school-lab decision --db data/lab3.db --assignments data/assignments.json --report-id <report-id> --teacher-id teacher-1 --outcome policy_violation --rationale "Обоснование"
+poetry run school-lab decision --db data/lab3.db --assignments data/assignments.json --report-id <report-id> --list
+poetry run school-lab batch data/submissions.jsonl --assignments data/assignments.json --db data/lab3.db --plugins config/plugins-with-failure.json --analyzer length --analyzer word-count --analyzer failing-plugin
+poetry run school-lab backup --db data/lab3.db --output data/lab3-backup.db
+poetry run school-lab restore --db data/lab3-restored.db --input data/lab3-backup.db
+poetry build
 ```
 
 Результаты на финальном коммите:
 
-- `pytest`: 402 passed.
-- Покрытие `school_lab`: 97% (2837 statements, 89 missed). Снижение относительно 99% в лабораторной №2 объясняется добавлением `jobs/benchmark.py` и subprocess-сценариев CLI, которые проверяются в отдельных процессах и не попадают в покрытие родительского pytest автоматически.
+- `pytest`: 435 passed.
+- Покрытие `school_lab`: 93% (3413 statements, 242 missed); снижение относительно 99% в ЛР2 объясняется большим объёмом subprocess-сценариев CLI, plugin-загрузки и релизных веток, которые проверяются в отдельных процессах и не попадают в покрытие родительского pytest автоматически.
 - `ruff check .`: All checks passed.
-- `ruff format --check .`: 75 files already formatted.
+- `ruff format --check .`: 86 files already formatted.
 - `evaluation.json`: token threshold 0.35, F1 0.667, undefined 1/37; AST threshold 0.50, F1 0.980, undefined 2/37; 7 разобранных случаев: 3 ошибки, 2 контроля шаблона и 2 неопределённых результата.
 - `benchmark.json` лабораторной №2: 3 повтора, N=100/1000/5000, baseline и optimized, `semantic_equivalence.all_equal=true`, analyze-время на N=5000 снижено на 81.79%, peak memory — на 10.16%.
 - `reports/lab3/benchmark.json`: 3 повтора, задержки ×3.73, CPU-потоки ×1.02, CPU-процессы ×1.45, смешанный набор ×1.80 при равном числе ошибок.
+- ЛР4: 33 тестовых случая (с учётом параметризации in-memory/SQLite), в том числе 2 crash-точки, исчерпание повторов, `TimeoutError`/permanent-ошибки, соблюдение `queue_limit` при retry/recovery, неблокирующий и отменяемый backoff, plugin-контракт/изоляция/откат регистрации, миграция v1→v2, backup/restore и CLI-сценарий с двумя решениями преподавателя.
+- Plugin-batch: 6 заданий, 4 `succeeded`, 2 `failed/adapter_error` без отчётов; код возврата 1.
+- `poetry build`: собраны `school_lab-1.0.0-py3-none-any.whl` и sdist; установка wheel в чистый `venv` вне исходного каталога и команды `import`/`submit`/`analyze`/`batch --plugins`/`backup`/`restore`/`diagnostics` выполнены успешно.
 
 ## Демонстрация защиты
 
@@ -224,6 +302,7 @@ poetry run school-lab batch data/submissions.jsonl --assignments data/assignment
 ## Известные ограничения
 
 - In-memory режим сохранён для старых команд и тестов; SQLite-состояние доступно при явном `--db`. Данные не синхронизируются между процессами автоматически.
+- Дедлайн executor'а переводит задание в терминальный `timed_out` и не повторяется автоматически; повтор после тайм-аута оформляется вручную. `TimeoutError` из анализатора, напротив, является временной ошибкой и повторяется.
 - Поток Python нельзя принудительно прервать: отмена и таймаут в потоковом режиме логические. Некооперативный адаптер может доработать в фоне, хотя его результат уже отброшен; для строгого прерывания нужен процессный worker.
 - `ProcessPoolExecutor` требует picklable-адаптер и не получает токен отмены; при закрытии он дожидается процессов.
 - `LengthAnalyzer` и `TemplateAnalyzer` простые, принятый код не запускается.
@@ -234,4 +313,9 @@ poetry run school-lab batch data/submissions.jsonl --assignments data/assignment
 - `similarity` CLI строит полный индекс в памяти; потоковость чтения не делает память константной.
 - SQLite ограничивает очередь по числу заданий, а не по памяти; большой отчёт занимает место в БД.
 - Benchmark измеряет синтетическую нагрузку на одной машине; абсолютные секунды зависят от окружения, а выводы об ускорении ограничены моделью нагрузки.
+- Модель доступа: локальный доверенный CLI, без аутентификации, ролей и HTTP-API; `report`/`decision` не проверяют права пользователя.
+- Принятый код не исполняется; безопасное исполнение недоверенного кода и sandbox отсутствуют.
+- После исчерпания повторов или permanent-ошибки нужен ручной разбор; внешняя LLM не подключена, её недоступность смоделирована исключением.
+- Масштаб проверен на синтетическом корпусе и локальной SQLite; большие БД, многопроцессный CLI и отдельный мониторинг не тестировались.
+- Проверка wheel выполнена локально в чистом `venv`; независимый второй студент/преподаватель для приёмки релиза не привлекался.
 - ИИ-модель не подключена; условная проверка ИИ-валидации не применима.

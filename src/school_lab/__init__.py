@@ -13,6 +13,7 @@ from school_lab.analysis import (
     validate_report,
 )
 from school_lab.analyzers import LengthAnalyzer, TemplateAnalyzer, build_default_registry
+from school_lab.backup import backup_database, restore_database
 from school_lab.errors import (
     AnalyzerExecutionError,
     DependencyUnavailableError,
@@ -47,6 +48,7 @@ from school_lab.models import (
     TeacherDecision,
 )
 from school_lab.parser import parse_assignments, parse_submission
+from school_lab.plugins import PluginLoadError, load_plugin_file, load_plugins_config
 from school_lab.sqlite_state import SQLiteStateRepository
 
 __all__ = [
@@ -77,6 +79,7 @@ __all__ = [
     "JobStatus",
     "LengthAnalyzer",
     "PermanentAnalyzerError",
+    "PluginLoadError",
     "RetryPolicy",
     "SQLiteStateRepository",
     "SchemaError",
@@ -84,11 +87,15 @@ __all__ = [
     "TeacherDecision",
     "TemplateAnalyzer",
     "TransientAnalyzerError",
+    "backup_database",
     "build_default_registry",
     "build_diagnostics",
     "build_report",
+    "load_plugin_file",
+    "load_plugins_config",
     "parse_assignments",
     "parse_submission",
+    "restore_database",
     "sha256_hex",
     "submission_hash",
     "validate_report",

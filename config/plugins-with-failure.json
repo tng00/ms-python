@@ -1,0 +1,4 @@
+[
+  "../examples/plugins/word_count.py",
+  "../examples/plugins/failing.py"
+]

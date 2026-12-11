@@ -21,6 +21,7 @@ def _duration_ms(started_at: str | None, finished_at: str | None) -> int | None:
 def build_diagnostics(repository: StateRepository) -> dict[str, Any]:
     """Summarize statuses, timings, retries, and failures from stored jobs."""
     jobs = repository.list_jobs()
+    retried_job_ids = {job.retry_of_job_id for job in jobs if job.retry_of_job_id is not None}
     status_counts = {status.value: 0 for status in JobStatus}
     errors: dict[str, int] = {}
     failed_jobs: list[dict[str, object]] = []
@@ -40,7 +41,7 @@ def build_diagnostics(repository: StateRepository) -> dict[str, Any]:
                     "attempt_no": job.attempt_no,
                     "error_code": job.error_code,
                     "error_message": job.error_message,
-                    "manual_review_required": True,
+                    "manual_review_required": job.job_id not in retried_job_ids,
                 }
             )
     return {

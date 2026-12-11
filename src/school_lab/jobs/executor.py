@@ -1,12 +1,12 @@
 """Bounded job executor built on concurrent.futures with retries and recovery hooks."""
 
 import asyncio
+import heapq
 import logging
 import queue
 import random
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import (
     CancelledError as FutureCancelledError,
@@ -89,6 +89,12 @@ class _ActiveJob:
     completed_at: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _RetryPlan:
+    job: AnalysisJob
+    delay: float
+
+
 class AnalysisJobExecutor:
     """Runs queued jobs with bounded concurrency, timeouts, retries, and cancellation."""
 
@@ -102,7 +108,6 @@ class AnalysisJobExecutor:
         backend: Backend = "thread",
         monotonic: Callable[[], float] = time.monotonic,
         retry_policy: RetryPolicy | None = None,
-        sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
     ) -> None:
         if (
@@ -125,8 +130,7 @@ class AnalysisJobExecutor:
         self._timeout_seconds = float(timeout_seconds)
         self._backend: Backend = backend
         self._monotonic = monotonic
-        self._retry_policy = retry_policy or RetryPolicy(max_attempts=service.max_attempts)
-        self._sleep = sleep
+        self._retry_policy = retry_policy or RetryPolicy()
         self._rng = rng or random.Random()
         self._pool: Executor | None = None
         self._closed = False
@@ -213,17 +217,23 @@ class AnalysisJobExecutor:
 
     def _run_queued(self, job_ids: Sequence[str] | None) -> tuple[AnalysisJob, ...]:
         pool = self._ensure_pool()
-        tracked_ids, pending = self._load_pending(job_ids)
+        tracked_ids, ready_jobs = self._load_pending(job_ids)
         tracked = list(tracked_ids)
         with self._state_lock:
             self._active.clear()
             self._job_meta.clear()
+        now = self._monotonic()
+        pending: list[tuple[float, int, AnalysisJob]] = [
+            (now, index, job) for index, job in enumerate(ready_jobs)
+        ]
+        heapq.heapify(pending)
+        sequence = len(pending)
         while pending or self._active:
-            self._dispatch_ready(pool, pending)
+            self._dispatch_ready(pool, pending, self._monotonic())
             self._handle_deadlines()
             if not pending and not self._active:
                 break
-            timeout = self._next_wait_timeout()
+            timeout = self._next_wait_timeout(pending)
             try:
                 kind, job_id = self._notifications.get(timeout=timeout)
             except queue.Empty:
@@ -233,6 +243,10 @@ class AnalysisJobExecutor:
                     entry = self._active.get(job_id)
                 if entry is not None:
                     entry.cancellation.cancel()
+                remaining = [item for item in pending if item[2].job_id != job_id]
+                if len(remaining) != len(pending):
+                    pending[:] = remaining
+                    heapq.heapify(pending)
                 continue
             with self._state_lock:
                 entry = self._active.pop(job_id, None)
@@ -243,21 +257,26 @@ class AnalysisJobExecutor:
                     and not entry.deadline_handled
                 ):
                     self._timeout_active_job(job_id, entry)
+                    self._pop_meta(job_id)
                     continue
-                retry = self._finish_job(job_id, entry.future)
-                if retry is not None:
-                    pending.append(retry)
-                    tracked.append(retry.job_id)
+                plan = self._finish_job(job_id, entry.future)
+                if plan is not None:
+                    sequence += 1
+                    heapq.heappush(
+                        pending,
+                        (self._monotonic() + plan.delay, sequence, plan.job),
+                    )
+                    tracked.append(plan.job.job_id)
         return tuple(self._service.get_job(job_id) for job_id in tracked)
 
     def _load_pending(
         self,
         job_ids: Sequence[str] | None,
-    ) -> tuple[tuple[str, ...], deque[AnalysisJob]]:
+    ) -> tuple[tuple[str, ...], list[AnalysisJob]]:
         repository = self._service.repository
         if job_ids is None:
             jobs = repository.list_jobs(status=JobStatus.QUEUED)
-            return tuple(job.job_id for job in jobs), deque(jobs)
+            return tuple(job.job_id for job in jobs), list(jobs)
         tracked_ids = tuple(dict.fromkeys(job_ids))
         jobs: list[AnalysisJob] = []
         for job_id in tracked_ids:
@@ -265,11 +284,16 @@ class AnalysisJobExecutor:
             if job is None:
                 raise JobNotFoundError(job_id)
             jobs.append(job)
-        return tracked_ids, deque(job for job in jobs if job.status is JobStatus.QUEUED)
+        return tracked_ids, [job for job in jobs if job.status is JobStatus.QUEUED]
 
-    def _dispatch_ready(self, pool: Executor, pending: deque[AnalysisJob]) -> None:
-        while pending and len(self._active) < self._concurrency_limit:
-            job = pending.popleft()
+    def _dispatch_ready(
+        self,
+        pool: Executor,
+        pending: list[tuple[float, int, AnalysisJob]],
+        now: float,
+    ) -> None:
+        while pending and len(self._active) < self._concurrency_limit and pending[0][0] <= now:
+            _, _, job = heapq.heappop(pending)
             self._dispatch_job(pool, job.job_id)
 
     def _meta_fields(self, job_id: str) -> dict[str, object]:
@@ -286,7 +310,7 @@ class AnalysisJobExecutor:
             meta = self._job_meta.get(job_id)
         if meta is None or meta.get("started") is None:
             return None
-        return int((time.monotonic() - float(meta["started"])) * 1000)
+        return int((self._monotonic() - float(meta["started"])) * 1000)
 
     def _pop_meta(self, job_id: str) -> dict[str, object]:
         with self._state_lock:
@@ -327,7 +351,7 @@ class AnalysisJobExecutor:
             return
         with self._state_lock:
             self._job_meta[job_id] = {
-                "started": time.monotonic(),
+                "started": self._monotonic(),
                 "correlation_id": running.correlation_id,
                 "attempt_no": running.attempt_no,
                 "analyzer_id": running.analyzer_id,
@@ -494,19 +518,28 @@ class AnalysisJobExecutor:
                 duration_ms=self._duration_ms(job_id),
             )
 
-    def _next_wait_timeout(self) -> float | None:
+    def _next_wait_timeout(
+        self,
+        pending: list[tuple[float, int, AnalysisJob]],
+    ) -> float | None:
+        now = self._monotonic()
+        waits: list[float] = []
         with self._state_lock:
-            deadlines = [
-                entry.deadline for entry in self._active.values() if not entry.deadline_handled
-            ]
-        if not deadlines:
+            waits.extend(
+                entry.deadline - now
+                for entry in self._active.values()
+                if not entry.deadline_handled
+            )
+        if pending and pending[0][0] > now:
+            waits.append(pending[0][0] - now)
+        if not waits:
             return None
-        return max(0.0, min(deadlines) - self._monotonic())
+        return max(0.0, min(waits))
 
-    def _finish_job(self, job_id: str, future: Future[AnalysisReport]) -> AnalysisJob | None:
+    def _finish_job(self, job_id: str, future: Future[AnalysisReport]) -> _RetryPlan | None:
         meta = self._pop_meta(job_id)
         start = meta.get("started")
-        duration_ms = int((time.monotonic() - float(start)) * 1000) if start is not None else None
+        duration_ms = int((self._monotonic() - float(start)) * 1000) if start is not None else None
         fields: dict[str, object] = {
             "correlation_id": meta.get("correlation_id"),
             "attempt_no": meta.get("attempt_no"),
@@ -549,7 +582,7 @@ class AnalysisJobExecutor:
                     retry = self._service.create_retry_job(job_id)
                     if retry is not None:
                         retry_index = max(1, self._service.retry_chain_length(retry) - 1)
-                        self._sleep(self._retry_policy.delay(retry_index, self._rng))
+                        delay = self._retry_policy.delay(retry_index, self._rng)
                         self._log(
                             logging.INFO,
                             "job.requeued",
@@ -560,7 +593,16 @@ class AnalysisJobExecutor:
                             duration_ms=duration_ms,
                             **_compatible(fields),
                         )
-                        return retry
+                        return _RetryPlan(job=retry, delay=delay)
+                    self._log(
+                        logging.ERROR,
+                        "job.retry_not_scheduled",
+                        job_id,
+                        status="failed",
+                        error_code="retry_not_scheduled",
+                        duration_ms=duration_ms,
+                        **_compatible(fields),
+                    )
                 return None
             code = (
                 "permanent_error"

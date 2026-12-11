@@ -1,7 +1,7 @@
 [project]
 name = "school-lab"
-version = "0.1.0"
-description = "Online school submission intake and extensible analyzers"
+version = "1.0.0"
+description = "Online school submission intake, analysis, similarity, durable jobs, and teacher decisions"
 authors = [
     {name = "Hoang Nguyen",email = "tnguen00@gmail.com"}
 ]

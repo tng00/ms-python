@@ -275,6 +275,8 @@ class JobService:
                 return existing
             if self.retry_chain_length(job) >= job.max_attempts:
                 return None
+            if self._repository.count_jobs(JobStatus.QUEUED) >= self._queue_limit:
+                return None
             attempt_no = self._repository.next_attempt_no(
                 job.submission_id,
                 job.analyzer_id,

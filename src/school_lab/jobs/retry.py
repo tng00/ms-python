@@ -1,4 +1,4 @@
-"""Retry limits and deterministic backoff/jitter computation."""
+"""Deterministic backoff/jitter computation for retries."""
 
 import math
 import random
@@ -7,18 +7,11 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True, slots=True)
 class RetryPolicy:
-    max_attempts: int = 3
     base_delay: float = 0.05
     factor: float = 2.0
     jitter: float = 0.1
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.max_attempts, bool)
-            or not isinstance(self.max_attempts, int)
-            or self.max_attempts < 1
-        ):
-            raise ValueError("max_attempts must be a positive integer")
         for name in ("base_delay", "factor", "jitter"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:

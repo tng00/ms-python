@@ -1,6 +1,8 @@
 # school-lab
 
-Учебная система онлайн-школы: приём и валидация сдач, расширяемые анализаторы, анализ сходства, ограниченный исполнитель заданий с отменой/таймаутом и состояние в SQLite.
+Учебная система онлайн-школы: приём и валидация сдач, расширяемые анализаторы, анализ сходства, ограниченный исполнитель заданий с отменой/таймаутом, состояние в SQLite, повторы и восстановление после сбоев, структурированные журналы, решения преподавателя, plugin API и воспроизводимый релиз `1.0.0`.
+
+Проект является учебным прототипом, а не production-системой: см. раздел «Ограничения».
 
 ## Требования
 
@@ -135,31 +137,148 @@ poetry run ruff check .
 poetry run ruff format --check .
 ```
 
+## Лабораторная №4. Надёжность, решения преподавателя и релиз
+
+### Ошибки, повторы и backoff
+
+- `PermanentAnalyzerError` и обычные ошибки адаптера не повторяются автоматически: неверная схема, недопустимый код или сломанный plugin дают `failed` с `error_type="permanent"`.
+- `TransientAnalyzerError`, `DependencyUnavailableError` и `TimeoutError`, возникший внутри анализатора, считаются временными: executor создаёт **новую попытку** отдельным `AnalysisJob` с `attempt_no+1` и `retry_of_job_id`, не перезаписывая историю. Число попыток ограничено `max_attempts` задания (по умолчанию 3, хранится в `AnalysisJob`). Дедлайн executor'а переводит задание в терминальный `timed_out` и не повторяется автоматически.
+- `RetryPolicy` задаёт `base_delay`, `factor`, `jitter`; генератор случайных чисел внедряется в executor, поэтому расчёт задержки детерминирован. Задержка после попытки `k`: `base_delay * factor**(k-1) + uniform(0, jitter * ...)`. Ожидание retry планируется по времени и не блокирует координатор: другие задания, отмена и дедлайны обрабатываются во время backoff.
+- Исчерпание попыток оставляет задания `failed` без отчёта; диагностика помечает ручным разбором только финальную failed-попытку без следующей попытки (`manual_review_required=true`). Промежуточные failed-попытки, у которых уже есть retry, получают `manual_review_required=false`.
+
+```powershell
+poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.json `
+  --submission-id sub-001 --analyzer length --max-attempts 3
+```
+
+### Восстановление, диагностика и журналы
+
+- `complete_job` идемпотентен: повторная запись того же `report_id` возвращает уже завершённое задание и не создаёт второй отчёт.
+- При восстановлении `running` с уже сохранённым отчётом примиряется в `succeeded` без дубля (сбой после сохранения до подтверждения); `running` без отчёта переводится в `failed/interrupted`, а с `--retry` получает новую `queued`-попытку (сбой после вычисления до сохранения) при наличии места в `queue_limit`. `queued` остаётся ожидающим. Автоповторы также не обходят `queue_limit`: если очередь заполнена, retry не создаётся, а failed-задание остаётся для ручного разбора.
+- `diagnostics` формирует JSON-сводку из SQLite-журнала: статусы, ошибки, число повторов, сумма/максимум времени обработки, `completed_job_ids` и список `failed_jobs` с булевым `manual_review_required` (true только для финальной неразрешённой failed-попытки).
+- `status` и `report` работают только на чтение; восстановление незавершённых заданий выполняют изменяющие команды `analyze`, `batch` и явная `recover`.
+- При `SCHOOL_LAB_LOG=1` CLI пишет JSON-строки в `stderr`. Форматтер выводит только allow-list полей: `correlation_id`, `job_id`, `attempt_no`, `status`, `duration_ms`, `error_code`, `analyzer_version`, `analyzer_id`; текст и код сдачи, токены и секреты не попадают в журнал.
+
+```powershell
+poetry run school-lab recover --db data/lab3.db --assignments data/assignments.json --retry
+poetry run school-lab diagnostics --db data/lab3.db --output reports/lab4/diagnostics.json
+
+$env:SCHOOL_LAB_LOG = "1"
+poetry run school-lab analyze --db data/lab3.db --assignments data/assignments.json `
+  --submission-id sub-001 --analyzer length --idempotency-key logged-1
+```
+
+### Решения преподавателя
+
+`TeacherDecision` хранится отдельно от `AnalysisReport`: `decision_id`, `report_id`, `teacher_id`, `outcome`, `rationale`, `created_at`. Допустимые `outcome`: `no_issue`, `needs_clarification`, `policy_violation`. Для `policy_violation` требуется непустой `rationale`; анализатор не создаёт решение и не выставляет `outcome`. Несколько решений по одному отчёту сохраняются как история.
+
+```powershell
+# Прочитать отчёт и evidence
+poetry run school-lab report --db data/lab3.db --assignments data/assignments.json --job-id <job-id>
+
+# Сохранить решение преподавателя и посмотреть историю
+poetry run school-lab decision --db data/lab3.db --assignments data/assignments.json `
+  --report-id <report-id> --teacher-id teacher-1 --outcome policy_violation `
+  --rationale "Код совпадает с работой другого студента"
+poetry run school-lab decision --db data/lab3.db --assignments data/assignments.json --report-id <report-id> --list
+
+# Получить решение по идентификатору
+poetry run school-lab decision --db data/lab3.db --assignments data/assignments.json --decision-id <decision-id>
+```
+
+Демосценарий Core: `submit` → `analyze --db` → `report` (преподаватель читает findings/evidence) → `decision` (сохраняет решение) → `report` или `decision --list` (студент/преподаватель получают отчёт и обратную связь). Локальный CLI не реализует аутентификацию и разграничение ролей; команды воспроизводимы в `tests/integration/test_lab4_cli.py`.
+
+### Plugin API
+
+Plugin — Python-файл с функцией `register(registry)`, регистрирующей анализатор в `AnalyzerRegistry`. Анализатор соблюдает общий контракт `Analyzer` и возвращает валидный `AnalysisReport`; для сборки отчёта используется `school_lab.analysis.build_report`.
+
+```python
+def register(registry):
+    registry.register("word-count", WordCountAnalyzer)
+```
+
+Конфигурация — JSON-массив путей к plugin-файлам относительно файла конфигурации:
+
+```json
+["../examples/plugins/word_count.py"]
+```
+
+Примеры: `examples/plugins/word_count.py`, `examples/plugins/failing.py`; конфигурации `config/plugins.json` и `config/plugins-with-failure.json`. Флаг `--plugins` доступен для `analyze` (legacy и persistent) и `batch`:
+
+```powershell
+poetry run school-lab batch data/submissions.jsonl --assignments data/assignments.json `
+  --db data/lab3.db --plugins config/plugins-with-failure.json `
+  --analyzer length --analyzer word-count --analyzer failing-plugin
+```
+
+Падение `failing-plugin` изолировано: остальные задания и их отчёты не повреждаются. Если `register(registry)` падает после частичной регистрации, уже добавленные им анализаторы удаляются из реестра.
+
+### Backup, restore и схема данных
+
+```powershell
+poetry run school-lab backup --db data/lab3.db --output data/lab3-backup.db
+poetry run school-lab restore --db data/lab3-restored.db --input data/lab3-backup.db
+```
+
+Копирование использует SQLite online backup API и `PRAGMA integrity_check`; пути источника и назначения должны различаться.
+
+SQLite (`PRAGMA user_version = 2`) содержит таблицы `submissions`, `jobs`, `job_idempotency`, `reports`, `teacher_decisions`. Миграция с версии 1 добавляет колонки `max_attempts`, `correlation_id`, `error_type`, `retry_of_job_id` и таблицу решений.
+
+| Таблица | Ключевые поля и ограничения |
+| --- | --- |
+| `submissions` | `submission_id` PK, `schema_version`, `student_id`, `assignment_id`, `submitted_at`, `text`, `code`, `template_id`, `ai_declaration_json` |
+| `jobs` | `job_id` PK, `submission_id` FK, `submission_hash`, `analyzer_id`, `config_hash`, `status`, `attempt_no`, timestamps, `error_code`, `error_message`, `max_attempts`, `correlation_id`, `error_type`, `retry_of_job_id` FK, `mode`, `config_version`; уникальность `(submission_id, analyzer_id, config_hash, attempt_no)` |
+| `job_idempotency` | `idempotency_key` PK, `job_id` UNIQUE FK, `request_hash` |
+| `reports` | `job_id` PK FK, `report_id` UNIQUE, `submission_id`, `submission_hash`, `analyzer_id`, `analyzer_version`, `config_hash`, `findings_json`, `created_at`, `review_required` |
+| `teacher_decisions` | `decision_id` PK, `report_id` FK, `teacher_id`, `outcome`, `rationale`, `created_at`; несколько строк на один `report_id` образуют историю |
+
+Переходы задания: `queued → running → succeeded | failed | cancelled | timed_out`; `failed` с `error_type="transient"` может породить новую `queued`-попытку (`attempt_no+1`) с отдельным `job_id` и `retry_of_job_id`, если не исчерпан `max_attempts` и не заполнен `queue_limit`. `running` после перезапуска либо примиряется в `succeeded` при наличии отчёта, либо переводится в `failed/interrupted` с возможной новой попыткой. `timed_out` — терминальный статус. Для одного `job_id` хранится не более одного канонического отчёта.
+
+### Релиз и установка wheel
+
+Версия пакета — `1.0.0`, тег релиза — `release-1.0`.
+
+```powershell
+poetry build
+python -m venv C:\temp\school-lab-release
+C:\temp\school-lab-release\Scripts\Activate.ps1
+python -m pip install dist\school_lab-1.0.0-py3-none-any.whl
+school-lab --help
+```
+
+В чистом окружении `poetry` не нужны: wheel устанавливает пакет и консольную команду `school-lab`. Проверка выполняется вне исходного каталога.
+
 ## Структура проекта
 
 ```text
 src/school_lab/
-  models.py        модели сдачи, отчёта, AnalysisJob, JobStatus
-  errors.py        коды и типы ошибок, очередь и идемпотентность
+  models.py        модели домена, AnalysisJob, TeacherDecision, JobStatus
+  errors.py        коды ошибок, очередь, идемпотентность, классы отказов
   parser.py        runtime-валидация JSON
   hashing.py       канонический JSON и SHA-256
   ports.py         Protocol-порты репозиториев, каталога, источника, анализатора
-  repositories.py  in-memory репозиторий состояния и каталог заданий
-  sqlite_state.py  SQLite-репозиторий с транзакциями и версией схемы
+  repositories.py  in-memory репозиторий состояния, решений и каталог заданий
+  sqlite_state.py  SQLite-репозиторий, транзакции, миграция схемы v1 → v2
+  backup.py        backup/restore SQLite через online backup API
   sources.py       JSONL-источник и in-memory источник
   acceptance.py    сервис приёма
   analysis.py      реестр анализаторов и валидация отчётов
   analyzers/       LengthAnalyzer, TemplateAnalyzer
-  jobs/            JobService, bounded executor, отмена, controllable adapter,
-                   benchmark
+  jobs/            JobService, bounded executor, retry policy, cancellation,
+                   controllable adapter, diagnostics, benchmark
+  plugins.py       загрузка plugin-файлов и JSON-конфигурации
+  observability.py JSON-журналы с безопасным allow-list полей
   similarity/      token/AST признаки, corpus, pipeline, compare, service,
                    evaluation, benchmark
-  cli.py           CLI import, analyze, similarity, batch, submit, status, report
+  cli.py           CLI import, analyze, similarity, batch, submit, status,
+                   report, decision, backup, restore, diagnostics, recover
+examples/plugins/  word_count.py и failing.py — примеры plugin API
+config/            plugins.json и plugins-with-failure.json
 data/similarity/   corpus.jsonl и pairs.jsonl
 scripts/           builder корпуса, evaluation и benchmark лабораторных №2–3
 reports/lab2/      evaluation.json и benchmark.json
 reports/lab3/      benchmark.json
-tests/             unit, contract, integration, включая subprocess-перезапуск SQLite
+tests/             unit, contract, integration, plugin- и CLI-сценарии
 ```
 
 ## Проверка качества
@@ -169,19 +288,26 @@ poetry run pytest
 poetry run pytest --cov=school_lab --cov-report=term-missing
 poetry run ruff check .
 poetry run ruff format --check .
+poetry run pytest tests/unit/test_lab4_reliability.py tests/unit/test_lab4_decisions.py tests/integration/test_lab4_cli.py tests/contract/test_plugin_contract.py
 ```
 
 ## Ограничения
 
 - In-memory режим сохранён для старых команд и тестов; SQLite-состояние доступно при явном `--db`.
-- Поток Python нельзя принудительно прервать: отмена/таймаут логические; для строгого прерывания нужен процессный worker.
+- Дедлайн executor'а переводит задание в терминальный `timed_out` и не повторяется автоматически; повторный запуск после тайм-аута оформляется новой попыткой вручную. `TimeoutError`, выброшенный анализатором, наоборот, считается временной ошибкой и повторяется.
+- Поток Python нельзя принудительно прервать: отмена и таймаут логические; некооперативный адаптер может доработать в фоне, хотя его результат отброшен.
 - `ProcessPoolExecutor` требует picklable-адаптер и не получает токен отмены; при закрытии ждёт процессов.
 - `LengthAnalyzer` и `TemplateAnalyzer` простые, принятый код не запускается.
 - Нет аутентификации, HTTP-API и распределённой блокировки нескольких CLI-процессов; восстановление `running` предполагает однопроцессный CLI.
 - `analyze` в legacy-режиме не анализирует дубликаты и сообщает о конфликтах в `stderr`.
-- Учебный корпус синтетический и малый; пороги и метрики не являются универсальной калибровкой.
+- Учебный корпус синтетический и малый; пороги и метрики не являются универсальной калибровкой для реального потока.
 - Token/AST не понимают семантику программ; AST-нормализация не является полным edit distance.
 - `similarity` строит полный индекс в памяти; потоковое чтение не делает память константной.
 - SQLite ограничивает очередь по числу заданий, а не по памяти; большой отчёт занимает место в БД.
 - Benchmark измеряет синтетическую нагрузку на одной машине; абсолютные секунды зависят от окружения.
+- Модель доступа: локальный доверенный CLI без аутентификации, ролей и HTTP-API; `report`/`decision` не проверяют права пользователя.
+- Принятый код не исполняется; безопасное исполнение недоверенного кода и sandbox отсутствуют. Текст сдачи не меняет рубрики и права: итоговое решение принимает только преподаватель.
+- После исчерпания повторов или permanent-ошибки нужен ручной разбор; внешняя LLM не подключена, её недоступность смоделирована исключением.
+- Масштаб проверен на синтетическом корпусе и локальной SQLite; большие БД, многопроцессный CLI и отдельный мониторинг не тестировались.
+- Проверка wheel выполнена локально в чистом `venv`; независимый второй студент/преподаватель для приёмки релиза не привлекался.
 - ИИ-модель не подключена; условная проверка ИИ-валидации не применима.
